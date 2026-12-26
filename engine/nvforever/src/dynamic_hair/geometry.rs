@@ -17,8 +17,8 @@ impl Geometry {
         Some(Self {
             authored: points.to_vec(),
             fitted: points.to_vec(),
-            // Stock copies stay anchored until a fit supplies coverage weights.
-            pins: vec![1.0; points.len()],
+            // Uncovered stock hair has no hat pins. Root weights come from the card topology.
+            pins: vec![0.0; points.len()],
             positions: points.to_vec(),
             velocities: vec![[0.0; 3]; points.len()],
         })
@@ -26,7 +26,7 @@ impl Geometry {
 
     pub fn at_rest(&self) -> bool {
         self.positions == self.fitted && self.fitted == self.authored
-            && self.pins.iter().all(|&p| p == 1.0)
+            && self.pins.iter().all(|&p| p == 0.0)
             && self.velocities.iter().all(|v| *v == [0.0; 3])
     }
 

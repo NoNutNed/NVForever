@@ -193,7 +193,7 @@ pub fn register(app: &mut App) {
             key: "hair-motion",
             group: GROUP_PICTURE,
             label: "Hair motion",
-            note: "Prepare a private copy of your visible rigid hair for motion. This preview does not simulate movement yet.",
+            note: "Let loose lengths of your third-person hair move with your head and body. Short styles stay fixed.",
             switches: "",
             get: |w| w.resource::<Hair>().motion,
             set: |w, on| w.resource_mut::<Hair>().motion = on,

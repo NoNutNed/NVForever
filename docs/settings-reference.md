@@ -1729,7 +1729,7 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 
 ### `hair-motion`: Hair motion
 
-- Off by default. Prepares a private copy of the local player's visible rigid hair. This preview does not simulate movement yet.
+- Off by default. Simulates loose lengths of the local player?s rigid third-person hair. Short styles and covered roots remain fixed. Turning motion off keeps any active headwear fit.
 
 ## Graphics › Shadows
 

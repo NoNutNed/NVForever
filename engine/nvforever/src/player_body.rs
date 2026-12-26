@@ -2804,6 +2804,9 @@ impl Plugin for PlayerBodyPlugin {
     fn build(&self, app: &mut App) {
         hair_probe::install(app);
         crate::dynamic_hair::install(app);
+        app.add_systems(Update, |paused: Option<Res<nvf_play::pause::Paused>>, mut hair: ResMut<crate::dynamic_hair::Paused>| {
+            hair.0 = paused.is_some_and(|p| p.0);
+        });
         crate::idles::install_inspect_cancellation(app);
         crate::idles::install_activate_idle_hold(app);
         // Furniture (`furniture.rs`) says what the body plays before it is posed.
@@ -4224,6 +4227,13 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
                 || skel.by_name.get(u.part.attach_bone()).copied() != head { continue; }
             let same = |i: usize| spawned.part_of.get(i) == Some(&p) && spawned.shape_of.get(i) == Some(&s);
             if k > 0 && same(k - 1) { continue; }
+            let bone = |name: &str| skel.by_name.get(name).map(|&i| spawned.nodes[i]);
+            commands.entity(entity).insert(crate::dynamic_hair::Driver::new(
+                spawned.nodes[head.unwrap()],
+                [bone("Bip01 Neck1"), bone("Bip01 Spine2"), bone("Bip01 Spine1"),
+                 bone("Bip01 L UpperArm"), bone("Bip01 R UpperArm")],
+                slots.iter().any(|mask| mask & fnv_actor::resolve::slot::BACKPACK != 0),
+            ));
             if let Some(piece) = fitted.remove(&(p,s)) {
                 if hair_probe::enabled() {
                     info!("hair fit draw root={:?} entity={entity:?} original={:?} pins={}", spawned.root, piece.original.id(), piece.state.pins.len());

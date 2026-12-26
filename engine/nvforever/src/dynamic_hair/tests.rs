@@ -269,7 +269,7 @@ fn bake_keeps_private_rest_shading_and_separate_pin_ranges() {
     assert_eq!(state.positions,state.fitted);
     assert_eq!(state.fitted[0],[0.,0.,1.]);
     assert_eq!(state.fitted[2],state.authored[2]);
-    let piece = static_mesh::FittedPiece { original: Handle::default(), state };
+    let piece = static_mesh::FittedPiece { handle: Handle::default(), original: Handle::default(), state };
     assert_eq!(piece.state.pins,[1.,0.5,0.]);
     assert_eq!(piece.original, Handle::default());
     assert_eq!(mesh.get_aabb().unwrap().center.z,0.5);
@@ -292,4 +292,154 @@ fn scalp_blends_bind_joints_and_rejects_missing_weights() {
     let surface = static_mesh::scalp(&mesh,&palette).unwrap();
     assert_eq!(surface.vertices[0],Vec3::X*3.);
     assert_eq!(surface.triangles,vec![[0,1,2]]);
+}
+
+const STRIP: [[f32; 3]; 5] = [
+    [12., -3., 0.], [3., -4., -1.], [3., -4., 1.], [-12., -7., 0.], [-12., -7., 1.],
+];
+const CARDS: [[usize; 3]; 3] = [[0, 1, 2], [1, 2, 3], [2, 3, 4]];
+const COVER: [f32; 5] = [0., 1., 0.9, 0., 0.5];
+
+fn strip() -> solver::Solver {
+    solver::Solver::analyze(&STRIP.map(Vec3::from), &COVER, &CARDS, true)
+}
+
+#[test]
+fn short_cards_and_detached_hairlines_remain_rigid() {
+    let mut points = STRIP.map(Vec3::from).to_vec();
+    points.extend([Vec3::X, Vec3::X * 4., Vec3::X * 3.]);
+    let mut cards = CARDS.to_vec();
+    cards.push([5, 6, 7]);
+    let s = solver::Solver::analyze(&points, &[0.; 8], &cards, false);
+    assert_eq!(s.counts(), (1, 4));
+    assert_eq!(strip().counts(), (1, 2));
+    assert_eq!(solver::Solver::analyze(&points, &[1.; 8], &cards, true).counts(), (0, 0));
+}
+
+#[test]
+fn turning_jump_fall_and_landing_are_bounded_then_settle() {
+    for hz in [8, 15, 30, 60, 144] {
+        let mut s = strip();
+        let mut points = STRIP;
+        let mut moved = false;
+        let dt = 1. / hz as f32;
+        for frame in 0..hz*8 {
+            let t = (frame as f32 * dt).min(2.);
+            let pose = Mat4::from_rotation_translation(Quat::from_rotation_y(4.*t),
+                Vec3::new(t*200., 300.*t*(2.-t), 0.));
+            s.advance(dt, pose);
+            let peak = s.pose(Mat4::IDENTITY, &[], &STRIP, &mut points).unwrap();
+            assert!(peak <= 10.001);
+            moved |= peak > 0.1;
+            assert_eq!(points[..3], STRIP[..3]);
+            assert!(Vec3::from(points[4]).distance(STRIP[4].into()) <= 5.001);
+        }
+        assert!(moved);
+        let settled = points;
+        let pose = Mat4::from_rotation_translation(Quat::from_rotation_y(8.), Vec3::X*400.);
+        for _ in 0..hz { s.advance(dt, pose); }
+        assert!(s.pose(Mat4::IDENTITY, &[], &STRIP, &mut points).unwrap() <= 2.001);
+        assert!(Vec3::from(points[3]).distance(settled[3].into()) < 0.001);
+    }
+}
+
+#[test]
+fn invalid_input_pause_teleport_and_camera_snap_clear_history() {
+    for (dt, pose) in [
+        (0.5, Mat4::IDENTITY), (f32::NAN, Mat4::IDENTITY),
+        (0.02, Mat4::ZERO), (0.02, Mat4::from_translation(Vec3::NAN)),
+        (0.02, Mat4::from_translation(Vec3::X*500.)),
+        (0.02, Mat4::from_rotation_y(3.)),
+    ] {
+        let mut s = strip();
+        s.advance(0.02, Mat4::IDENTITY);
+        s.advance(0.02, Mat4::IDENTITY);
+        let mut out = STRIP;
+        assert!(s.pose(Mat4::IDENTITY, &[], &STRIP, &mut out).unwrap() > 0.);
+        assert!(!s.advance(dt, pose));
+        assert_eq!(s.pose(Mat4::IDENTITY, &[], &STRIP, &mut out), Some(0.));
+        assert_eq!(out, STRIP);
+        assert!(!s.advance(0.02, Mat4::IDENTITY));
+    }
+}
+
+#[test]
+fn contact_preserves_clearance_and_respects_covered_roots() {
+    let mut s = strip();
+    for _ in 0..60 { s.advance(0.016, Mat4::IDENTITY); }
+    let mut out = STRIP;
+    let center = Vec3::from(STRIP[3]) - Vec3::Y*3.;
+    let capsule = solver::Capsule(center-Vec3::Z, center+Vec3::Z, 3.);
+    s.pose(Mat4::IDENTITY, &[], &STRIP, &mut out).unwrap();
+    assert!(out[3][1] < STRIP[3][1]);
+    s.pose(Mat4::IDENTITY, &[capsule], &STRIP, &mut out).unwrap();
+    assert!(Vec3::from(out[3]).distance(center) >= 2.999);
+    assert_eq!(out[..3], STRIP[..3]);
+}
+
+#[test]
+fn switching_motion_off_restores_the_exact_fitted_mesh() {
+    let (mut app, original, head, _, _, _) = setup();
+    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(16)));
+    app.world_mut().entity_mut(head).insert(GlobalTransform::IDENTITY);
+    let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, STRIP.to_vec())
+        .with_inserted_indices(Indices::U32(CARDS.into_iter().flatten().map(|i| i as u32).collect()));
+    let handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+    let mut state = Geometry::new(&STRIP).unwrap();
+    state.authored[0][0] += 2.;
+    state.pins.copy_from_slice(&COVER);
+    app.world_mut().spawn((Mesh3d(handle.clone()), Transform::IDENTITY, Driver::new(head, [None;5], false),
+        static_mesh::FittedPiece { original, handle: handle.clone(), state }));
+    let read = |app: &App| static_mesh::positions(app.world().resource::<Assets<Mesh>>().get(&handle).unwrap()).unwrap().to_vec();
+    *app.world_mut().resource_mut::<Options>() = Options { motion: true, headwear: true };
+    for _ in 0..10 { app.update(); }
+    assert_ne!(read(&app)[3], STRIP[3]);
+    assert_eq!(read(&app)[..3], STRIP[..3]);
+    app.world_mut().resource_mut::<Options>().motion = false;
+    app.update();
+    assert_eq!(read(&app), STRIP);
+}
+
+#[test]
+fn backpack_contact_is_separate_from_torso_and_follows_equipment() {
+    fn tip(pack: bool) -> Vec3 {
+        let (mut app, original, head, _, _, _) = setup();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(16)));
+        let world = app.world_mut();
+        world.entity_mut(head).insert(GlobalTransform::IDENTITY);
+        let chest = world.spawn(GlobalTransform::from_translation(Vec3::new(-7., -4.4, 0.))).id();
+        let spine = world.spawn(GlobalTransform::from_translation(Vec3::new(-16., -4.4, 0.))).id();
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, STRIP.to_vec())
+            .with_inserted_indices(Indices::U32(CARDS.into_iter().flatten().map(|i| i as u32).collect()));
+        let handle = world.resource_mut::<Assets<Mesh>>().add(mesh);
+        let state = Geometry::new(&STRIP).unwrap();
+        let bones = [None, Some(chest), Some(spine), None, None];
+        world.spawn((Mesh3d(handle.clone()), Transform::IDENTITY, Driver::new(head, bones, pack),
+            static_mesh::FittedPiece { original, handle: handle.clone(), state }));
+        *world.resource_mut::<Options>() = Options { motion: true, headwear: true };
+        for _ in 0..50 { app.update(); }
+        let mesh = app.world().resource::<Assets<Mesh>>().get(&handle).unwrap();
+        Vec3::from(static_mesh::positions(mesh).unwrap()[3])
+    }
+    let bare = tip(false);
+    let packed = tip(true);
+    assert!(bare.y < packed.y - 0.1);
+    assert!(packed.y >= -7.051);
+}
+
+#[test]
+fn sustained_fall_allows_more_lift_than_a_normal_step() {
+    let mut s = strip();
+    let mut points = STRIP;
+    let mut peak = 0f32;
+    for i in 0..120 {
+        let pose = Mat4::from_translation(Vec3::NEG_Y * (i as f32 * 8.));
+        s.advance(1./60., pose);
+        peak = peak.max(s.pose(Mat4::IDENTITY, &[], &STRIP, &mut points).unwrap());
+    }
+    assert!(peak > 2. && peak <= 10.001);
+    assert!(points[3][1] > STRIP[3][1]);
+    assert_eq!(points[..3], STRIP[..3]);
 }

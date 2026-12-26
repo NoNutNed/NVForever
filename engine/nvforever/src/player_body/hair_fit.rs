@@ -130,12 +130,13 @@ fn candidate(cache: &mut Cache, a: &Appearance, skel: &PreparedSkeleton, ctx: &m
     let mut result = Pieces::new();
     for (i,j,mesh,state) in outputs {
         let u = &mut uses[i];
-        let original = u.meshes[j].replace(ctx.models.meshes.add(mesh)).unwrap_or_else(|| u.part.shapes[j].mesh.clone());
+        let handle = ctx.models.meshes.add(mesh);
+        let original = u.meshes[j].replace(handle.clone()).unwrap_or_else(|| u.part.shapes[j].mesh.clone());
         if result.keys().all(|&(p,_)| p != i) {
             u.hidden_shapes.retain(|n| !n.eq_ignore_ascii_case("NoHat"));
             u.hidden_shapes.push("Hat".into());
         }
-        result.insert((i,j), FittedPiece { original, state });
+        result.insert((i,j), FittedPiece { original, handle, state });
     }
     Some(result)
 }

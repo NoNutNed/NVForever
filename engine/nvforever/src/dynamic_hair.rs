@@ -1,9 +1,14 @@
-//! Reversible mesh ownership for the local third-person rig. Static fitting is optional. Motion is not simulated.
+//! Reversible mesh ownership for the local third-person rig. Static fitting and motion are independent.
 use bevy::{asset::RenderAssetUsages, mesh::VertexAttributeValues, prelude::*};
 use std::sync::Arc;
 
 #[path = "dynamic_hair/geometry.rs"]
 mod geometry;
+#[path = "dynamic_hair/solver.rs"]
+mod solver;
+#[path = "dynamic_hair/motion.rs"]
+mod motion;
+pub(crate) use motion::{Driver, Paused};
 use geometry::Geometry;
 
 #[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,7 +48,9 @@ impl Piece {
 }
 
 pub(crate) fn install(app: &mut App) {
-    app.init_resource::<Options>().add_systems(PostUpdate, sync);
+    app.init_resource::<Options>().init_resource::<Paused>().add_systems(PostUpdate, (
+        sync, motion::animate.after(sync).after(bevy::transform::TransformSystems::Propagate),
+    ));
 }
 
 fn clone_mesh(source: &Mesh) -> Option<(Mesh, Geometry)> {

@@ -76,6 +76,7 @@ pub(crate) fn scalp(mesh: &Mesh, palette: &[Mat4]) -> Option<fit::Surface> {
 #[derive(Component)]
 pub(crate) struct FittedPiece {
     pub original: Handle<Mesh>,
+    pub handle: Handle<Mesh>,
     pub state: Geometry,
 }
 
