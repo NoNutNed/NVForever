@@ -1725,11 +1725,15 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 
 ### `hair-headwear`: Headwear fitting
 
-- Off by default. Fits the local player's full rigid hairstyle under the Pre-War Baseball Cap. Unsupported headwear keeps the original variant.
+- Off by default. Fits the local player's rigid hairstyle under headwear with a closed crown and a high rim. Supports rigid hats and hats weighted to the head bone. Full head coverage, replacement hair, moving headgear and invalid geometry keep the original appearance.
 
 ### `hair-motion`: Hair motion
 
-- Off by default. Simulates loose lengths of the local player?s rigid third-person hair. Short styles and covered roots remain fixed. Turning motion off keeps any active headwear fit.
+- Off by default. Simulates loose lengths of the local player's rigid third-person hair. Short styles and covered roots remain fixed. Turning motion off keeps any active headwear fit.
+
+### `hair-strength`: Hair motion strength
+
+- Sets how far loose lengths move, from 0% to 200% in 10% steps. 100% preserves the original motion. 0% holds the fitted rest pose. The setting has no effect when Hair motion is off. Higher values can cause clipping. The INI stores the slider position from 0 to 1, with 0.5 as the default.
 
 ## Graphics › Shadows
 

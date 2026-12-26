@@ -45,21 +45,20 @@ pub(super) fn prepare(cache: &mut Cache, a: &Appearance, skel: &PreparedSkeleton
     if !a.hat { return blocked("no hat"); }
     let mut gear = indices.iter().enumerate().filter(|&(i,&k)|
         a.parts[k].role == "armor" && slots[i] & (slot::HEAD | slot::HAIR | slot::HAT | 0x200) != 0);
-    let Some((cap,&k)) = gear.next() else { return blocked("missing cap"); };
+    let Some((cap,_)) = gear.next() else { return blocked("missing headwear"); };
     if gear.next().is_some() { return blocked("conflicting headwear"); }
-    // Only the tested rigid baseball cap family is opted in. Open helmets, headbands
-    // and unknown modded pieces must retain their resolver-selected variants.
-    let model = &a.parts[k].model;
-    if slots[cap] & (slot::HEAD | slot::HAIR) != 0 || slots[cap] & slot::HAT == 0
-        || !model.rsplit(['/', '\\']).next().is_some_and(|n| n.eq_ignore_ascii_case("hat1950sadultcap.nif")) {
-        return blocked("unsupported headwear");
-    }
+    // Hat + Hair still selects a hair variant. Hair alone may represent a wig.
+    if !eligible(slots[cap]) { return blocked("unsupported headwear"); }
     let start = std::time::Instant::now();
     let Some(result) = candidate(cache, a, skel, ctx, uses, indices, cap) else {
         return blocked("incomplete or unsafe geometry");
     };
     if trace { info!("hair fit committed pieces={} elapsed_us={}", result.len(),start.elapsed().as_micros()); }
     result
+}
+
+fn eligible(mask: u32) -> bool {
+    mask & slot::HAT != 0 && mask & slot::HEAD == 0
 }
 
 fn candidate(cache: &mut Cache, a: &Appearance, skel: &PreparedSkeleton, ctx: &mut ActorCtx,
@@ -77,33 +76,48 @@ fn candidate(cache: &mut Cache, a: &Appearance, skel: &PreparedSkeleton, ctx: &m
         let role = a.parts[k].role.as_str();
         if role == "hair" {
             hair_parts += 1;
-            if !u.part.shapes.iter().any(|s| named(s,"Hat"))
-                || !u.part.shapes.iter().any(|s| named(s,"NoHat"))
-                || !u.hidden_shapes.iter().any(|n| n.eq_ignore_ascii_case("NoHat")) { return None; }
+            // Stock hides NoHat, even on a mesh with no alternate. Include visible
+            // unnamed sections but never substitute a lone Hat variant for full hair.
+            let has = |name| u.part.shapes.iter().any(|s| named(s, name));
+            if has("Hat") && !has("NoHat") { return None; }
+            if has("NoHat") && !u.hidden_shapes.iter().any(|n| n.eq_ignore_ascii_case("NoHat")) {
+                return None;
+            }
         } else if role != "head:head" && i != cap { continue; }
         for (j,shape) in u.part.shapes.iter().enumerate() {
             if shape.cap || u.hidden_indices.contains(&j) { continue; }
             if role == "hair" && named(shape,"Hat") { continue; }
             if !(role == "hair" && named(shape,"NoHat")) && u.hidden_shapes.iter().any(|n| named(shape,n)) { continue; }
             let mesh = source(u,j,meshes)?;
-            if role == "head:head" {
-                if !input.scalp.vertices.is_empty() { return None; }
+            if role == "head:head" || (i == cap && shape.skin.is_some()) {
                 let (binds, names) = shape.skin.as_ref()?;
+                // Hats exported as skin can be just as rigid as attached shapes.
+                // A moving joint would invalidate this static head-relative shell.
+                if i == cap && !names.iter().all(|n| skel.by_name.get(n) == Some(&head)) {
+                    return None;
+                }
                 let poses = ctx.models.bindposes.get(binds)?;
                 let palette = names.iter().enumerate().map(|(idx,name)| {
                     let bone = *skel.by_name.get(name)?;
                     Some(head_inv * Mat4::from(*skel.bind_world.get(bone)?) * *poses.get(idx)?)
                 }).collect::<Option<Vec<_>>>()?;
-                input.scalp = static_mesh::scalp(mesh, &palette)?;
+                let surface = static_mesh::scalp(mesh, &palette)?;
+                if i == cap {
+                    input.cap.append(surface);
+                } else {
+                    if !input.scalp.vertices.is_empty() { return None; }
+                    input.scalp = surface;
+                }
                 continue;
             }
             let matrix = rigid(u,skel,head,j)?;
             let points = static_mesh::positions(mesh)?;
             let transformed = points.iter().map(|&v| matrix.transform_point3(Vec3::from(v)));
             if i == cap {
-                let base = input.cap.vertices.len();
-                input.cap.vertices.extend(transformed);
-                input.cap.triangles.extend(static_mesh::triangles(mesh)?.into_iter().map(|t| t.map(|v| v+base)));
+                input.cap.append(crate::dynamic_hair::fit::Surface {
+                    vertices: transformed.collect(),
+                    triangles: static_mesh::triangles(mesh)?,
+                });
             } else {
                 let begin = input.hair.len();
                 if begin + points.len() > 60_000 { return None; }

@@ -11,10 +11,17 @@ mod motion;
 pub(crate) use motion::{Driver, Paused};
 use geometry::Geometry;
 
-#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Options {
     pub headwear: bool,
     pub motion: bool,
+    pub strength: u16,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { headwear: false, motion: false, strength: 100 }
+    }
 }
 
 impl Options {
@@ -86,7 +93,7 @@ fn sync(
     *was_on = on;
     let trace = tracing_enabled();
     if trace && options.is_changed() {
-        info!("dynamic hair options headwear={} motion={}", options.headwear, options.motion);
+        info!("dynamic hair options headwear={} motion={} strength={}", options.headwear, options.motion, options.strength);
     }
     // Asset edits are infrequent. Only changes to the original invalidate the copy.
     for event in events.read() {

@@ -73,7 +73,7 @@ fn repeated_toggles_preserve_layers_visibility_shadows_and_other_actors() {
     assert!(app.world().get::<Piece>(primary).unwrap().live.is_none());
     assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 1);
     for motion in [false, true, false, true] {
-        *app.world_mut().resource_mut::<Options>() = Options { headwear: !motion, motion };
+        *app.world_mut().resource_mut::<Options>() = Options { headwear: !motion, motion, ..default() };
         app.update();
         let copy = id(&app, primary);
         assert_ne!(copy, source.id());
@@ -82,7 +82,7 @@ fn repeated_toggles_preserve_layers_visibility_shadows_and_other_actors() {
         assert_eq!(app.world().get::<Visibility>(primary), Some(&Visibility::Hidden));
         assert!(app.world().get::<NotShadowCaster>(layer).is_some());
         assert!(app.world().get::<NotShadowCaster>(primary).is_none());
-        *app.world_mut().resource_mut::<Options>() = Options { headwear: true, motion: true };
+        *app.world_mut().resource_mut::<Options>() = Options { headwear: true, motion: true, ..default() };
         app.update();
         assert_eq!(id(&app, primary), copy);
         *app.world_mut().resource_mut::<Options>() = Options::default();
@@ -392,7 +392,7 @@ fn switching_motion_off_restores_the_exact_fitted_mesh() {
     app.world_mut().spawn((Mesh3d(handle.clone()), Transform::IDENTITY, Driver::new(head, [None;5], false),
         static_mesh::FittedPiece { original, handle: handle.clone(), state }));
     let read = |app: &App| static_mesh::positions(app.world().resource::<Assets<Mesh>>().get(&handle).unwrap()).unwrap().to_vec();
-    *app.world_mut().resource_mut::<Options>() = Options { motion: true, headwear: true };
+    *app.world_mut().resource_mut::<Options>() = Options { motion: true, headwear: true, ..default() };
     for _ in 0..10 { app.update(); }
     assert_ne!(read(&app)[3], STRIP[3]);
     assert_eq!(read(&app)[..3], STRIP[..3]);
@@ -418,7 +418,7 @@ fn backpack_contact_is_separate_from_torso_and_follows_equipment() {
         let bones = [None, Some(chest), Some(spine), None, None];
         world.spawn((Mesh3d(handle.clone()), Transform::IDENTITY, Driver::new(head, bones, pack),
             static_mesh::FittedPiece { original, handle: handle.clone(), state }));
-        *world.resource_mut::<Options>() = Options { motion: true, headwear: true };
+        *world.resource_mut::<Options>() = Options { motion: true, headwear: true, ..default() };
         for _ in 0..50 { app.update(); }
         let mesh = app.world().resource::<Assets<Mesh>>().get(&handle).unwrap();
         Vec3::from(static_mesh::positions(mesh).unwrap()[3])
@@ -442,4 +442,68 @@ fn sustained_fall_allows_more_lift_than_a_normal_step() {
     assert!(peak > 2. && peak <= 10.001);
     assert!(points[3][1] > STRIP[3][1]);
     assert_eq!(points[..3], STRIP[..3]);
+}
+
+#[test]
+fn headwear_is_classified_by_coverage_and_height() {
+    let src = cap_input();
+    let check = |gear: &fit::Surface| fit::fit(&src.scalp, gear, &src.hair);
+    // A shallow asymmetric crown and a broad, flared brim are both valid.
+    let mut sloped = cylinder(2., 7., 6., true);
+    for v in &mut sloped.vertices {
+        v.x += v.z * 0.18;
+    }
+    assert_eq!(check(&sloped).unwrap().pins[0], 1.);
+    let mut brimmed = cylinder(2., 7., 6., true);
+    brimmed.append(cylinder(2., 2.2, 10., false));
+    assert_eq!(check(&brimmed).unwrap().pins[0], 1.);
+    assert!(check(&cylinder(-2., 7., 6., true)).is_none());
+    assert!(check(&cylinder(6., 8., 6., true)).is_none());
+    assert!(check(&cylinder(2., 7., 6., false)).is_none());
+}
+
+#[test]
+fn single_bone_skin_and_rigid_crown_fit_identically() {
+    let src = cap_input();
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    let n = src.cap.vertices.len();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION,
+        src.cap.vertices.iter().map(|p| (*p - Vec3::X * 6.).to_array()).collect::<Vec<_>>());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX,
+        VertexAttributeValues::Uint16x4(vec![[0; 4]; n]));
+    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1., 0., 0., 0.]; n]);
+    mesh.insert_indices(Indices::U32(src.cap.triangles.iter().flatten().map(|&i| i as u32).collect()));
+    let bound = static_mesh::scalp(&mesh, &[Mat4::from_translation(Vec3::X * 6.)]).unwrap();
+    let rigid = fit::fit(&src.scalp, &src.cap, &src.hair).unwrap();
+    let fitted = fit::fit(&src.scalp, &bound, &src.hair).unwrap();
+    assert_eq!(fitted.points, rigid.points);
+    assert_eq!(fitted.pins, rigid.pins);
+}
+
+#[test]
+fn strength_scales_only_free_lengths_before_collision() {
+    assert_eq!(Options::default().strength, 100);
+    let mut s = strip();
+    for _ in 0..60 { s.advance(0.016, Mat4::IDENTITY); }
+    let sample = |strength, contacts: &[solver::Capsule]| {
+        let mut out = STRIP;
+        let peak = s.pose_scaled(strength, Mat4::IDENTITY, contacts, &STRIP, &mut out).unwrap();
+        assert_eq!(out[..3], STRIP[..3]);
+        (peak, out)
+    };
+    assert_eq!(sample(0, &[]), (0., STRIP));
+    let normal = sample(100, &[]).0;
+    let strong = sample(200, &[]);
+    assert!(normal > 0.1 && (strong.0 - 2. * normal).abs() < 0.001);
+    assert_eq!(sample(u16::MAX, &[]), strong);
+    let center = Vec3::from(STRIP[3]) - Vec3::Y * 3.;
+    let capsule = solver::Capsule(center - Vec3::Z, center + Vec3::Z, 3.);
+    let protected = sample(200, &[capsule]).1;
+    assert!(Vec3::from(protected[3]).distance(center) >= 2.999);
+    for i in 0..120 {
+        s.advance(1./60., Mat4::from_translation(Vec3::NEG_Y * (i as f32 * 8.)));
+    }
+    let mut out = STRIP;
+    assert!(s.pose_scaled(200, Mat4::IDENTITY, &[], &STRIP, &mut out).unwrap() <= 10.001);
+    assert_eq!(out[..3], STRIP[..3]);
 }

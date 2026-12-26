@@ -183,7 +183,7 @@ pub fn register(app: &mut App) {
             key: "hair-headwear",
             group: GROUP_PICTURE,
             label: "Headwear fitting",
-            note: "Fit your full rigid hairstyle under the Pre-War Baseball Cap. Unsupported headwear keeps its original style.",
+            note: "Fit full-length rigid hair under hats with a closed crown. Unsupported headwear keeps its original style.",
             switches: "",
             get: |w| w.resource::<Hair>().headwear,
             set: |w, on| w.resource_mut::<Hair>().headwear = on,
@@ -199,6 +199,17 @@ pub fn register(app: &mut App) {
             set: |w, on| w.resource_mut::<Hair>().motion = on,
             slider: None,
         });
+        add_setting(app, Setting::slider(
+            "hair-strength", GROUP_PICTURE, "Hair motion strength",
+            "How far loose hair moves. 100% is the original motion. Higher values increase sway and can cause clipping.",
+            Slider {
+                get: |w| w.resource::<Hair>().strength as f32 / 200.0,
+                set: |w, v| w.resource_mut::<Hair>().strength = (v.clamp(0., 1.) * 200.).round() as u16,
+                min: 0.0,
+                step: 0.05,
+                shown: Some(|v| format!("{:.0}%", v * 200.0)),
+            },
+        ));
     }
     if has_body {
         add_setting(

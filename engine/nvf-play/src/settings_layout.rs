@@ -500,6 +500,7 @@ mod shared_table_tests {
         ("first-person-body", "Display"),
         ("hair-headwear", "Display"),
         ("hair-motion", "Display"),
+        ("hair-strength", "Display"),
         ("weapon-inertia", "Display"),
         ("camera-motion", "Display"),
         ("third-person-motion", "Display"),

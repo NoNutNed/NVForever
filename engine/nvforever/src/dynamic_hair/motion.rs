@@ -59,6 +59,7 @@ pub(super) fn animate(
     mut drivers:Query<(&mut Driver,&Transform,&Mesh3d,Option<&Piece>,Option<&FittedPiece>)>,
     world:Query<&GlobalTransform>,mut meshes:ResMut<Assets<Mesh>>,
 ){
+    let enabled = options.motion && options.strength > 0;
     for (mut driver,transform,draw,piece,fit) in &mut drivers {
         let Some((handle,state))=fit.map(|f|(&f.handle,&f.state)).or_else(||piece?.live.as_ref().map(|p|(&p.handle,&p.geometry))) else {
             driver.run=None;continue
@@ -67,7 +68,7 @@ pub(super) fn animate(
         let local=transform.to_matrix();
         if driver.run.as_ref().is_some_and(|r|r.id!=handle.id()){driver.run=None}
         let valid=local.is_finite() && local.determinant().abs()>1e-7;
-        if driver.run.as_ref().is_none_or(|r|r.local!=local) && options.motion && valid {
+        if driver.run.as_ref().is_none_or(|r|r.local!=local) && enabled && valid {
             let Some(tris)=meshes.get(handle).and_then(triangles) else {continue};
             let points:Vec<_>=state.fitted.iter().map(|p|local.transform_point3((*p).into())).collect();
             if points.iter().any(|p|!p.is_finite() || p.length()>500.) {continue}
@@ -77,22 +78,22 @@ pub(super) fn animate(
         }
         let Driver {head,bones,pack,run}=driver.as_mut();
         let Some(run)=run else {continue};
-        if run.solver.counts().0==0 || (!options.motion && !run.moving) {continue}
+        if run.solver.counts().0==0 || (!enabled && !run.moving) {continue}
         let start=Instant::now();
         let pose=world.get(*head).map_or(Mat4::ZERO,|g|g.to_matrix());
-        let active=valid && options.motion && !paused.0 && run.solver.advance(time.delta_secs(),pose);
+        let active=valid && enabled && !paused.0 && run.solver.advance(time.delta_secs(),pose);
         let mut count=0;
         let peak=if active {
             let bodies=contacts(*bones,*pack,pose.inverse(),&world);
             count=bodies.len();
-            run.solver.pose(local.inverse(),&bodies,&state.fitted,&mut run.points)
+            run.solver.pose_scaled(options.strength, local.inverse(),&bodies,&state.fitted,&mut run.points)
         }else{None};
         if peak.is_none(){
             // Preserve the first sample when advance is priming a new run.
-            if active || !valid || !options.motion || paused.0 {run.solver.reset()}
+            if active || !valid || !enabled || paused.0 {run.solver.reset()}
             if !run.moving {continue}
             run.points.copy_from_slice(&state.fitted);
-            if tracing_enabled(){info!("hair motion restored fitted rest enabled={}",options.motion)}
+            if tracing_enabled(){info!("hair motion restored fitted rest enabled={}",enabled)}
         }
         run.moving=peak.is_some();
         run.sim_us+=start.elapsed().as_micros();

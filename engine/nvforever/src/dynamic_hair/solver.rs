@@ -13,12 +13,17 @@ impl Capsule {
     fn project(&self, rest:Vec3, point:Vec3)->Vec3 {
         let axis=self.1-self.0;
         let radial=|p:Vec3| p-self.0-axis*((p-self.0).dot(axis)/axis.length_squared().max(1e-6)).clamp(0.,1.);
-        let d=radial(point);
-        if d.length_squared()>=self.2*self.2{return point}
-        // Preserve authored intersections. Don't push an already tucked card out of a hat.
-        let old=radial(rest);
-        let gap=self.2.min(old.length())-d.length();
-        point+ d.try_normalize().unwrap_or_else(||old.normalize_or_zero())*gap.max(0.)
+        let d = radial(point);
+        let old = radial(rest);
+        let clearance = self.2.min(old.length());
+        // Strong motion can cross the axis. Project back onto the supporting
+        // plane on the rest side so a subsequent travel clamp stays outside.
+        if d.dot(old) <= 0. {
+            let normal = old.normalize_or_zero();
+            return point + normal * (clearance - old.length() - (point - rest).dot(normal)).max(0.);
+        }
+        if d.length_squared() >= clearance * clearance { return point; }
+        point + d.normalize_or_zero() * (clearance - d.length())
     }
 }
 
@@ -140,14 +145,23 @@ impl Solver {
         true
     }
 
-    pub fn pose(&self, inverse:Mat4,contacts:&[Capsule],rest:&[[f32;3]],out:&mut [[f32;3]])->Option<f32>{
+    #[cfg(test)]
+    pub fn pose(&self, inverse: Mat4, contacts: &[Capsule], rest: &[[f32;3]], out: &mut [[f32;3]]) -> Option<f32> {
+        self.pose_scaled(100, inverse, contacts, rest, out)
+    }
+
+    pub fn pose_scaled(&self, strength: u16, inverse:Mat4,contacts:&[Capsule],rest:&[[f32;3]],out:&mut [[f32;3]])->Option<f32>{
+        // Scale before collision projection. Preserve exact pins and the absolute
+        // ten-unit fall limit even at maximum strength.
+        let gain = strength.min(200) as f32 / 100.;
+        let limit = ((LIMIT + self.lift) * gain).min(10.);
         let mut peak=0f32;
         for b in &self.bindings {
             let g=&self.guides[b.guide];
             let offset=g.nodes[b.link].offset.lerp(g.nodes[b.link+1].offset,b.fraction);
-            let mut point=b.rest+offset*b.free;
+            let mut point = b.rest + offset * (b.free * gain);
             for c in contacts {point=c.project(b.rest,point)}
-            let d=(point-b.rest).clamp_length_max((LIMIT+self.lift)*b.free);
+            let d=(point-b.rest).clamp_length_max(limit * b.free);
             peak=peak.max(d.length());
             let p=Vec3::from(rest[b.index])+inverse.transform_vector3(d);
             if !p.is_finite(){return None}

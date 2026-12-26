@@ -9,6 +9,14 @@ pub(crate) struct Surface {
     pub triangles: Vec<[usize; 3]>,
 }
 
+impl Surface {
+    pub(crate) fn append(&mut self, other: Self) {
+        let base = self.vertices.len();
+        self.vertices.extend(other.vertices);
+        self.triangles.extend(other.triangles.into_iter().map(|t| t.map(|i| base + i)));
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Triangle(Vec3, Vec3, Vec3);
 
@@ -156,6 +164,10 @@ pub(crate) fn fit(head: &Surface, cap: &Surface, hair: &[Vec3]) -> Option<Fit> {
     let shell = Tree::new(cap)?;
     let mut center = (skull.1.min+skull.1.max)*0.5;
     center.x += (skull.1.max.x-skull.1.min.x)*0.05;
+    // Classify by the actual worn shell. A low skirt (helmets and masks)
+    // reaches below the upper half of the head. A floating ornament can
+    // have a roof without intersecting the crown. Keep both stock.
+    if shell.1.min.x < center.x || shell.1.min.x > skull.1.max.x { return None; }
     let rim = opening(&shell, center)?;
     let mut out = Fit::default();
     for &p in hair {
