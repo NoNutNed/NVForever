@@ -128,6 +128,7 @@ impl Yard {
             searching: &searching,
             creatures_fighting: &creatures,
             wandering: &self.wandering,
+            drawing_walk: &HashMap::new(),
         };
         let event = mover.walk(NPC, &mut self.walker, &self.nav, DT);
         self.now += DT;
