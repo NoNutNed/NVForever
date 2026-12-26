@@ -1,159 +1,67 @@
-# NVForever
+# NVForever Combat Restoration
 
-An open-source, clean-room reimplementation of the **Fallout: New Vegas** engine, in the
-spirit of OpenMW. It runs on the data files of *your own copy* of the game; it ships no
-Bethesda content and contains no Bethesda or Gamebryo code.
+An unofficial fork of [NVForever](https://github.com/LootJunkieAzza/NVForever) that brings player movement and creature attacks closer to *Fallout: New Vegas*.
 
-NVForever is not affiliated with or endorsed by Bethesda Softworks, ZeniMax Media,
-Microsoft or Obsidian Entertainment. See [LEGAL.md](LEGAL.md).
+Try a sideways power attack and hold the opposite direction halfway through. The swing carries you through the step, and you can still turn. With a Super Sledge, standing still gives you the regular power attack. Move forward to use the weapon's custom swing.
+
+## Creature combat
+
+Turn on **Settings → Gameplay → Combat → Creature melee restoration**. This setting also controls when creatures fire their built-in weapons. Player melee changes work independently of this setting.
+
+- A ghoul can follow you as it closes the distance, then commit to its swing. The game checks for contact when the animation reaches the hit marker.
+- A Lakelurk winds up before it fires. If it dies during the windup, the shot never leaves. The same timing code handles other built-in weapons, including a Sentry Bot's minigun.
+- Ghost People release a throwing spear when the animation reaches the throw cue. If it was their last spear, they finish the throw before drawing another weapon.
+
+The engine reads the animation that actually plays. That matters with [Enhanced Creatures](https://www.nexusmods.com/newvegas/mods/92824), where Centaur attacks with the same filename can have different release times. The playtests covered several encounters with version 1.11a. The mod is optional.
 
 ## Getting started
 
-1. Own and install *Fallout: New Vegas* (base game; DLC optional).
-2. Download a build from the [releases page](https://github.com/LootJunkieAzza/NVForever/releases)
-   and unpack it **outside** the game folder.
-3. Run `nvforever.exe` (or `./nvforever.sh` on Linux) and point it at your game folder
-   when asked.
+This branch contains source code. Official NVForever downloads follow upstream and don't include these changes. You'll need your own installation of *Fallout: New Vegas*. Keep the engine outside the game folder.
 
-The Windows programs are not code-signed yet, so the first start may bring up SmartScreen's
-**Windows protected your PC** with an unknown publisher. That is about the missing
-signature, not a detection. Download only from the releases page above and, if you want to
-be sure, compare the archive's checksum with `SHA256SUMS.txt` on the same release
-(`Get-FileHash` in PowerShell). If they match, open the prompt's details and choose to run
-the program.
+### Building on Windows
 
-NVForever never writes into the game folder. Its settings, saves and logs live in
-`Documents\My Games\NVForever`. To keep them elsewhere (another drive, or out of a
-OneDrive-synced Documents), use **Home folder → Change…** on the launcher's Game folder
-page: it copies your settings, load order, saves and mods to the new folder (or starts
-empty there) and leaves the old folder as it was.
+Install [Git](https://git-scm.com/), [Rust](https://rustup.rs/) with the MSVC toolchain, the Visual Studio C++ build tools and Python 3.11 or newer. Run these commands in PowerShell.
 
-Optional: NVIDIA DLSS upscaling on an RTX graphics card (Windows), with files downloaded
-from NVIDIA: see [docs/dlss.md](docs/dlss.md).
-
-Optional: the launcher's look, from its built-in themes to your own colours: see
-[docs/launcher-themes.md](docs/launcher-themes.md).
-
-## Mods
-
-- **Mod Organizer 2:** add `nvforever.exe` to MO2's executables (the drop-down beside
-  **Run**, then **<Edit…>**) and start it from there. It loads the plugins ticked in MO2,
-  in MO2's order, and the game folder MO2 manages. See
-  [docs/mod-organizer-2.md](docs/mod-organizer-2.md). `--mo2` only reads that instance.
-  Started from MO2, NVForever leaves out the launcher's own mods folder.
-- **Without a mod manager:** put the mod in the game's `Data` folder, then turn its plugin
-  on in `Documents\My Games\NVForever\plugins.txt` with a `*` in front of its line. The
-  order of the lines is the load order. NVForever keeps its own list, so the original
-  game's mod list is not changed. A plugin, archive, or loose file in `Data` is still read.
-
-The launcher's Mods page is its own manager. Mod folders live in the launcher
-home's `mods` folder, not in the game folder: `Documents\My Games\NVForever\mods`
-on Windows, `~/.local/share/nvforever/mods` on Linux, or under `NVFOREVER_HOME`
-when it is set.
-
-- Drop a folder or an archive on the mod list. An installer that needs a choice
-  opens its own window. New plugins from that folder appear in the list.
-- Drag a folder to move it. The bottom checked folder wins when two share a file.
-  **Conflicts** marks a shared file green when this folder's copy is used, and red
-  when a lower folder's copy wins (**Hide conflicts** turns the marks off).
-- Drag plugins the same way. **Apply** writes the plugin list and the folder
-  order the launcher uses. It does not link or copy files into the game folder.
-  The base game and a mod installed in `Data` are still read from there. A file
-  of the same name in the mods folder is the one opened.
-
-A profile is a name you type, plus the folder order and the plugin order on the
-page. The name is one folder name, not a path.
-
-- **Save** updates the open profile. **Add profile**, or Enter in the name, stores
-  the same lists under that name in `profiles` next to the mods folder, and asks
-  before it replaces one that already exists. There is no save-location picker.
-  **Save backup** keeps a dated copy of the mod list and the load order.
-  Lowering how many are kept asks before the oldest backups are deleted.
-  The mods themselves stay. **Load backup** writes that copy into a profile.
-  None of these copy mod files.
-  A profile folder holds:
-  - `modlist.txt` — one mod a line, in Mod Organizer 2's form, so MO2 can read it.
-    `+` is enabled, `-` is disabled, and a separator is `-Name_separator`.
-    Right-click a row for a separator above or below it. Double-click a separator to
-    rename it. The winning mod is first in the file. The page shows that mod last.
-  - `locks.txt` — the locked mods, one a line (MO2's list has no lock mark).
-  - `plugins.txt` — plugins that are enabled, a `*` before the name.
-  - `loadorder.txt` — every plugin on the page, first loaded first.
-  - `note.txt` — the note on the profile.
-  - `archives.txt` — archive names stored with the profile, one a line.
-- **Load** puts that profile's mod list and load order on the page. It does not
-  copy a mod. Profiles are saved only in the launcher's `profiles` folder. A
-  profiles folder dropped on the path line (an older instance's) can be read and
-  loaded, and nothing is written into it.
-
-**Apply** and **Load** do not write the game `Data` folder. Loose files in the
-launcher's Overwrite folder become a mod from the mod list's right-click menu,
-**Make mod below**. The new mod sits under that row. The game folder is not
-used. Reading another program's instance with `--mo2` stays read-only.
-
-You can still drop an archive onto the Mods page. **Quick Install** opens.
-OK uses the archive as it is. Manual lists the files, and `<data>` is the
-folder that becomes the mod. Nothing is copied until OK, and it is not copied
-into Data. The install runs in the background with a progress bar and a **Stop**
-button; the rest of the Mods page and Play wait until it ends. After an install, a copy of the archive (or of a single file installed by
-itself, such as a plugin) is kept in the launcher's `downloads` folder (the **Downloads**
-tab). **Saves** is a tab on the right of the Mods page.
-
-Script extenders (xNVSE, JIP LN, JohnnyGuitar and several smaller ones) are built into the
-engine: their script functions run without the plugin `.dll` files, which NVForever never
-loads. A mod that needs a plugin's engine patches, or a function not built yet, may not work.
-
-## Building from source
-
-Needs [Rust](https://rustup.rs) and Python 3.11+.
-
-On Apple Silicon, use a native Rust toolchain and Xcode Command Line Tools. The command
-below builds the macOS executable; it uses Metal and reads the same `Data` directory as
-the Windows version. You don't need to run `FalloutNV.exe`. Settings, saves and logs on
-macOS go in `~/Library/Application Support/NVForever`.
-
-```bash
-cd engine
-cargo run --release --bin nvforever -- --data "<path to Fallout New Vegas>/Data"
+```powershell
+git clone --branch combat-restoration https://github.com/NoNutNed/NVForever.git
+Set-Location NVForever
+Push-Location engine
+cargo quick --locked -p nvforever --bin nvforever
+Pop-Location
 ```
 
-The launcher is a separate program, from the repository root:
+To try it with a separate profile, run these commands from the repository root. Enter the path to the game's Data folder when prompted.
 
-```bash
-cargo build --release --locked -p nvf-launcher
+```powershell
+$env:NVFOREVER_DATA = Read-Host 'Fallout New Vegas Data folder'
+$env:NVFOREVER_HOME = Join-Path $env:LOCALAPPDATA 'NVForever-Combat-Playtest'
+$env:NVFOREVER_CREATURE_MELEE = '1'
+$env:NVF_REPORTS = '0'
+.\engine\target\release-quick\nvforever.exe --esm-schema schemas/fnv --nif-schema schemas/nif
 ```
 
-The program is `target/release/nvforever-launcher` (`nvforever-launcher.exe` on Windows).
+The executable path assumes Cargo's default target directory. See the [build guide](docs/development.md) for other setups.
 
-Experimental Android source builds: [docs/android.md](docs/android.md) (device qualification pending).
+### Using an existing save
 
-More: [docs/development.md](docs/development.md) (build, test, options, tools) ·
-[docs/status.md](docs/status.md) (what's built and what's left) ·
-[open issues](https://github.com/LootJunkieAzza/NVForever/issues) (the work to do).
+Back up your profile first. Copy the saves you want to try into the new profile's `saves` folder. Keep the original mod list and load order, and use a fresh manual save slot. The playtest build loaded older saves and reloaded new ones. Going back to an older engine with a new save is untested.
 
-## Community
+### Playing co-op
 
-Chat, questions and playtesting: [Discord](https://discord.gg/AGVJQRSUrH).
+Use the same build and animation files on both computers. The host decides when a hit lands. The guest uses the host's choice of attack to play the matching animation. Rapid minigun fire can produce fewer visible flashes on the guest than rounds fired on the host.
 
-## Bugs
+## Branches and feedback
 
-Report bugs and differences from the original with the
-[issue forms](https://github.com/LootJunkieAzza/NVForever/issues/new/choose). Crash
-reports are written to `Documents\My Games\NVForever\logs`. Never attach game files.
+| Branch | Purpose |
+| --- | --- |
+| `combat-restoration` | The playtest version described here, based on [nightly-20261225.1](https://github.com/LootJunkieAzza/NVForever-Nightly/releases/tag/nightly-20261225.1) |
+| `main` | Unmodified upstream code |
+| `development` | Work in progress, initially identical to the playtest branch |
 
-ReShade is not supported: it runs inside the game and can crash it. To remove it, run
-ReShade's own setup program again, choose `nvforever.exe` and uninstall.
+If you report a difference, mention the weapon or creature, the direction you moved, the camera view and any animation replacers. For co-op, say which player saw the problem. Please leave game files and saves out of reports.
 
-## Contributing
+[Changes and test results](CHANGELOG.md) · [Combat implementation notes](docs/spec-notes/combat-restoration.md) · [Original NVForever README](README.upstream.md)
 
-Pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: the clean-room
-rules there decide what can be merged.
+## Credits and license
 
-## Support
-
-NVForever is free. If you'd like to support it: [ko-fi.com/lootjunkieazza](https://ko-fi.com/lootjunkieazza).
-Donations buy nothing extra; you still need your own copy of the game.
-
-## Licence
-
-GPL-3.0-or-later; see [LICENSE](LICENSE) and [LEGAL.md](LEGAL.md#licence).
+LootJunkieAzza and the NVForever contributors built the engine. This fork adds combat changes developed with help from OpenAI Codex. It has no official affiliation with the upstream project or the game's publishers. See the [license](LICENSE), [legal notes](LEGAL.md) and [contribution guide](CONTRIBUTING.md).
