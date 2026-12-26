@@ -2801,6 +2801,7 @@ fn toggle_iron_sights(input: nvf_play::bindings::ControlInput, mut body: ResMut<
 impl Plugin for PlayerBodyPlugin {
     fn build(&self, app: &mut App) {
         hair_probe::install(app);
+        crate::dynamic_hair::install(app);
         crate::idles::install_inspect_cancellation(app);
         crate::idles::install_activate_idle_hold(app);
         // Furniture (`furniture.rs`) says what the body plays before it is posed.
@@ -4205,6 +4206,34 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         }
     }
     let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
+    // [observed: spawn_actor] A shape's optional blended draw follows its solid draw.
+    // Only tag visible, rigid player hair. Do not touch the resolver or its Hat filter.
+    if view == View::Third && head.is_some() {
+        for (k, &entity) in spawned.drawn.iter().enumerate() {
+            let (p, s) = (spawned.part_of[k], spawned.shape_of[k]);
+            if a.parts[part_index[p]].role != "hair" { continue; }
+            let u = &uses[p];
+            let shape = &u.part.shapes[s];
+            if u.by_ancestor || shape.cap || shape.skin.is_some()
+                || skel.by_name.get(u.part.attach_bone()).copied() != head { continue; }
+            let same = |i: usize| spawned.part_of.get(i) == Some(&p) && spawned.shape_of.get(i) == Some(&s);
+            if k > 0 && same(k - 1) { continue; }
+            let layer = same(k + 1).then(|| spawned.drawn[k + 1]);
+            let overridden = u.meshes.get(s).and_then(Option::as_ref);
+            // FaceGen::morph allocates this override per actor. Keep its existing CPU
+            // vertices through extraction so a late toggle sees the authored morph.
+            // Never change asset usage on the shared part mesh.
+            if let Some(handle) = overridden.filter(|h| **h != shape.mesh) {
+                if let Some(mesh) = ctx.models.meshes.get_mut_untracked(handle) {
+                    mesh.asset_usage |= bevy::asset::RenderAssetUsages::MAIN_WORLD;
+                }
+            }
+            commands.entity(entity).insert(crate::dynamic_hair::Piece::new(
+                spawned.root, layer, overridden.unwrap_or(&shape.mesh).clone(),
+                overridden.is_none().then(|| shape.cpu.clone()),
+            ));
+        }
+    }
     if view == View::Third && hair_probe::enabled() {
         hair_probe::capture(commands, a, &skel, &spawned, &uses, &part_index, &hide, &slots);
     }

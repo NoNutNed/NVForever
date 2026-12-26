@@ -178,6 +178,29 @@ pub fn register(app: &mut App) {
     // The resolution first, then full screen [owner 2026-10-18].
     register_window_display(app);
     if has_body {
+        use crate::dynamic_hair::Options as Hair;
+        add_setting(app, Setting {
+            key: "hair-headwear",
+            group: GROUP_PICTURE,
+            label: "Headwear fitting",
+            note: "Prepare a private copy of your visible rigid hair for headwear fitting. This preview keeps the original hat style.",
+            switches: "",
+            get: |w| w.resource::<Hair>().headwear,
+            set: |w, on| w.resource_mut::<Hair>().headwear = on,
+            slider: None,
+        });
+        add_setting(app, Setting {
+            key: "hair-motion",
+            group: GROUP_PICTURE,
+            label: "Hair motion",
+            note: "Prepare a private copy of your visible rigid hair for motion. This preview does not simulate movement yet.",
+            switches: "",
+            get: |w| w.resource::<Hair>().motion,
+            set: |w, on| w.resource_mut::<Hair>().motion = on,
+            slider: None,
+        });
+    }
+    if has_body {
         add_setting(
             app,
             Setting {

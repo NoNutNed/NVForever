@@ -498,6 +498,8 @@ mod shared_table_tests {
         // The GPU (#6636, nvforever gpu_choice.rs).
         ("gpu", "Display"),
         ("first-person-body", "Display"),
+        ("hair-headwear", "Display"),
+        ("hair-motion", "Display"),
         ("weapon-inertia", "Display"),
         ("camera-motion", "Display"),
         ("third-person-motion", "Display"),

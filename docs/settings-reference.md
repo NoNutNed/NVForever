@@ -1721,6 +1721,16 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - More: docs/spec-notes/quality-presets.md
 - Registered in `engine/nvforever/src/quality.rs`
 
+## Graphics › Dynamic Hair
+
+### `hair-headwear`: Headwear fitting
+
+- Off by default. Prepares a private copy of the local player's visible rigid hair. This preview keeps the stock hat style and does not fit it yet.
+
+### `hair-motion`: Hair motion
+
+- Off by default. Prepares a private copy of the local player's visible rigid hair. This preview does not simulate movement yet.
+
 ## Graphics › Shadows
 
 ### `sun-shadows`: Sun shadows

@@ -284,6 +284,7 @@ mod dialogue_pipboy;
 mod pipboy_check;
 mod pipboy_controls;
 mod pipboy_ready;
+mod dynamic_hair;
 mod player_body;
 mod stealth_field;
 mod stray_commands;
