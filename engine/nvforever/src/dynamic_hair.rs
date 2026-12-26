@@ -1,4 +1,4 @@
-//! Reversible mesh ownership for the local third-person rig. No fitting or solver yet.
+//! Reversible mesh ownership for the local third-person rig. Static fitting is optional. Motion is not simulated.
 use bevy::{asset::RenderAssetUsages, mesh::VertexAttributeValues, prelude::*};
 use std::sync::Arc;
 
@@ -143,3 +143,8 @@ fn tracing_enabled() -> bool {
 #[cfg(test)]
 #[path = "dynamic_hair/tests.rs"]
 mod tests;
+
+#[path = "dynamic_hair/fit.rs"]
+pub(crate) mod fit;
+#[path = "dynamic_hair/static_mesh.rs"]
+pub(crate) mod static_mesh;

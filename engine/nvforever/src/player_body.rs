@@ -2767,6 +2767,8 @@ mod sequence_pose_aid;
 
 #[path = "player_body/hair_probe.rs"]
 mod hair_probe;
+#[path = "player_body/hair_fit.rs"]
+mod hair_fit;
 
 #[path = "player_body/mirror_legs.rs"]
 mod mirror_legs;
@@ -3118,6 +3120,7 @@ fn default_eye(skel: &PreparedSkeleton, head: usize) -> Vec3 {
 
 #[derive(Default)]
 struct BodyRebuildState {
+    hair: crate::dynamic_hair::static_mesh::Cache,
     last_look: f32,
     last_pipboy_resets: u64,
 }
@@ -3125,6 +3128,7 @@ struct BodyRebuildState {
 #[allow(clippy::too_many_arguments)]
 fn ensure_body(
     mut commands: Commands,
+    hair_options: Res<crate::dynamic_hair::Options>,
     world: Option<Res<ActorWorld>>,
     sim: Res<SimState>,
     mut state: ResMut<PlayerBody>,
@@ -3182,8 +3186,9 @@ fn ensure_body(
     let change = world.change(FormId::PLAYER_REF.0);
     let look_changed = state.body.as_ref().is_some_and(|b| b.look != look || b.change != change);
     let look_due = look_changed && real.elapsed_secs() - rebuild.last_look >= LOOK_REBUILD;
+    let hair_changed = rebuild.hair.switch(hair_options.headwear);
     let fp_body = state.first_person_body;
-    if state.body.as_ref().is_none_or(|b| b.worn != worn || b.biped_models != biped_models || b.first_person_body != fp_body) || look_due || force_body {
+    if state.body.as_ref().is_none_or(|b| b.worn != worn || b.biped_models != biped_models || b.first_person_body != fp_body) || look_due || force_body || hair_changed {
         if look_due {
             rebuild.last_look = real.elapsed_secs();
             debug!("player body: the look changed; rebuilt");
@@ -3196,7 +3201,7 @@ fn ensure_body(
         }
         if hair_probe::enabled() {
             let previous = state.body.as_ref();
-            info!("hair probe rebuild initial={} equipment={} model={} fp_body={} look={look_due} update3d={update_3d} pipboy={pipboy_reset} reload={equip_mask:#x}",
+            info!("hair probe rebuild initial={} equipment={} model={} fp_body={} look={look_due} update3d={update_3d} pipboy={pipboy_reset} reload={equip_mask:#x} fitting={hair_changed}",
                 previous.is_none(), previous.is_some_and(|b| b.worn != worn), previous.is_some_and(|b| b.biped_models != biped_models),
                 previous.is_some_and(|b| b.first_person_body != fp_body));
         }
@@ -3207,7 +3212,7 @@ fn ensure_body(
             }
         }
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-        match build(&mut commands, world_root, &world, &mut ctx, &worn, look.as_ref(), biped_models, fp_body) {
+        match build(&mut commands, world_root, &world, &mut ctx, &worn, look.as_ref(), biped_models, fp_body, &mut rebuild.hair) {
             Ok(mut b) => {
                 // The new body goes on with the old one's clips and pose: no T-pose while
                 // its clips would fade in [owner 2026-10-17: "a few frames where the model
@@ -3512,7 +3517,7 @@ fn weapon_zero_shapes_warning(view: View, path: &str, shapes: usize) -> Option<S
 const LOOK_REBUILD: f32 = 0.1;
 
 #[allow(clippy::too_many_arguments)]
-fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, worn: &[FormId], look: Option<&fnv_actor::Look>, biped_models: fnv_actor::resolve::BipedModels, first_person_body: bool) -> Result<Body, String> {
+fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, worn: &[FormId], look: Option<&fnv_actor::Look>, biped_models: fnv_actor::resolve::BipedModels, first_person_body: bool, hair: &mut crate::dynamic_hair::static_mesh::Cache) -> Result<Body, String> {
     let resolve = |worn: &[FormId]| world.resolve_as_with_biped_models(FormId::PLAYER_BASE.0, FormId::PLAYER_REF.0, Some(worn), look, &biped_models);
     let a = resolve(worn)?;
     // The armour pieces drawn (an addon in the Backpack slot is left out while a weapon
@@ -3526,7 +3531,7 @@ fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut 
     }
     info!("player body: armour drawn {drawn:?}");
     let scale = a.race_height as f32;
-    let third = build_rig(commands, parent, world, ctx, &a, View::Third, None, first_person_body)?;
+    let third = build_rig(commands, parent, world, ctx, &a, View::Third, None, first_person_body, Some(hair))?;
     let vfs = ctx.models.data.vfs.clone();
     // A held weapon's own addons (WEAP BIPL, `equipped`) are worn by the first-person
     // arms only when the weapon has no model of its own for that view: the Bladed
@@ -3537,7 +3542,7 @@ fn build(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut 
     let first_worn = first_person::first_person_worn(&world.actors, worn);
     let first_a = if first_worn.len() == worn.len() { None } else { Some(resolve(&first_worn)?) };
     let (fa, shows) = first_person::appearance(&world.actors, first_a.as_ref().unwrap_or(&a), |p| vfs.exists(p));
-    let first = match build_rig(commands, parent, world, ctx, &fa, View::First, Some(&shows), false) {
+    let first = match build_rig(commands, parent, world, ctx, &fa, View::First, Some(&shows), false, None) {
         Ok(r) => Some(r),
         Err(e) => {
             warn!("player body: no first-person rig ({e}); the third-person body's head gives the view");
@@ -4082,7 +4087,7 @@ fn keep_light_glow(uses: &mut [(usize, PartUse)]) {
 /// Spawn one rig of appearance `a` under `parent` (its transform set each frame).
 /// `shows` (first person): per part of `a`, how it shows.
 #[allow(clippy::too_many_arguments)]
-fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, a: &Appearance, view: View, shows: Option<&[Show]>, first_person_body: bool) -> Result<Rig, String> {
+fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, a: &Appearance, view: View, shows: Option<&[Show]>, first_person_body: bool, hair: Option<&mut crate::dynamic_hair::static_mesh::Cache>) -> Result<Rig, String> {
     let skel = ctx.skeleton(&a.skeleton).ok_or_else(|| format!("skeleton {} not loaded", a.skeleton))?;
     let mut stats = crate::actors::ActorStats::default();
     let mut uses = part_uses(a, world, ctx, &mut stats);
@@ -4185,6 +4190,8 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         [outer, inner]
     });
     let parent = lens.map_or(parent, |[_, inner]| inner);
+    let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
+    let mut fitted = hair.map(|cache| hair_fit::prepare(cache, a, &skel, ctx, &mut uses, &part_index, &slots)).unwrap_or_default();
     let spawned = spawn_actor(commands, parent, Transform::from_scale(Vec3::splat(a.race_height as f32)), &skel, &uses);
     commands.entity(spawned.root).insert(Name::new(format!("Player body ({view:?} person)")));
     if view == View::Third {
@@ -4205,7 +4212,6 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
             }
         }
     }
-    let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
     // [observed: spawn_actor] A shape's optional blended draw follows its solid draw.
     // Only tag visible, rigid player hair. Do not touch the resolver or its Hat filter.
     if view == View::Third && head.is_some() {
@@ -4218,6 +4224,13 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
                 || skel.by_name.get(u.part.attach_bone()).copied() != head { continue; }
             let same = |i: usize| spawned.part_of.get(i) == Some(&p) && spawned.shape_of.get(i) == Some(&s);
             if k > 0 && same(k - 1) { continue; }
+            if let Some(piece) = fitted.remove(&(p,s)) {
+                if hair_probe::enabled() {
+                    info!("hair fit draw root={:?} entity={entity:?} original={:?} pins={}", spawned.root, piece.original.id(), piece.state.pins.len());
+                }
+                commands.entity(entity).insert(piece);
+                continue;
+            }
             let layer = same(k + 1).then(|| spawned.drawn[k + 1]);
             let overridden = u.meshes.get(s).and_then(Option::as_ref);
             // FaceGen::morph allocates this override per actor. Keep its existing CPU

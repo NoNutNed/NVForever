@@ -183,7 +183,7 @@ pub fn register(app: &mut App) {
             key: "hair-headwear",
             group: GROUP_PICTURE,
             label: "Headwear fitting",
-            note: "Prepare a private copy of your visible rigid hair for headwear fitting. This preview keeps the original hat style.",
+            note: "Fit your full rigid hairstyle under the Pre-War Baseball Cap. Unsupported headwear keeps its original style.",
             switches: "",
             get: |w| w.resource::<Hair>().headwear,
             set: |w, on| w.resource_mut::<Hair>().headwear = on,

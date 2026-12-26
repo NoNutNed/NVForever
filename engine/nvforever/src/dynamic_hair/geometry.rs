@@ -1,7 +1,7 @@
 //! Vertex state only. No engine assets, scheduling or rendering dependencies.
 type Point = [f32; 3];
 
-pub(super) struct Geometry {
+pub(crate) struct Geometry {
     pub authored: Vec<Point>,
     pub fitted: Vec<Point>,
     pub pins: Vec<f32>,
@@ -17,7 +17,7 @@ impl Geometry {
         Some(Self {
             authored: points.to_vec(),
             fitted: points.to_vec(),
-            // Everything stays anchored until the fitting and motion passes exist.
+            // Stock copies stay anchored until a fit supplies coverage weights.
             pins: vec![1.0; points.len()],
             positions: points.to_vec(),
             velocities: vec![[0.0; 3]; points.len()],

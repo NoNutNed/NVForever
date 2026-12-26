@@ -1725,7 +1725,7 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 
 ### `hair-headwear`: Headwear fitting
 
-- Off by default. Prepares a private copy of the local player's visible rigid hair. This preview keeps the stock hat style and does not fit it yet.
+- Off by default. Fits the local player's full rigid hairstyle under the Pre-War Baseball Cap. Unsupported headwear keeps the original variant.
 
 ### `hair-motion`: Hair motion
 

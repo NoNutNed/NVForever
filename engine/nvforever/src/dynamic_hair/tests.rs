@@ -168,3 +168,128 @@ fn stale_root_cannot_attach_to_a_recycled_entity() {
     assert_eq!(id(&app, stale), source.id());
     assert_ne!(id(&app, fresh), source.id());
 }
+
+// A closed crown with a circular opening. The player head's up axis is local X.
+fn cylinder(bottom: f32, top: f32, r: f32, roof: bool) -> fit::Surface {
+    let mut shape = fit::Surface::default();
+    for i in 0..32 {
+        let angle = std::f32::consts::TAU * i as f32 / 32.;
+        for x in [bottom, top] {
+            shape.vertices.push(Vec3::new(x, r*angle.cos(), r*angle.sin()));
+        }
+        let a = 2*i;
+        let b = (a+2)%64;
+        shape.triangles.extend([[a,b,b+1],[a,b+1,a+1]]);
+        if roof { shape.triangles.push([a+1,b+1,64]); }
+    }
+    shape.vertices.push(Vec3::X*top);
+    shape
+}
+
+fn cap_input() -> static_mesh::Input {
+    static_mesh::Input {
+        scalp: cylinder(-5.,5.,4.,true),
+        cap: cylinder(2.,7.,6.,true),
+        hair: vec![Vec3::X*9.,Vec3::new(1.,9.,0.),Vec3::new(-12.,9.,0.),Vec3::X*5.5],
+        parts: vec![(Mat4::IDENTITY,4)],
+        scale: 1.,
+    }
+}
+
+#[test]
+fn fit_tucks_crown_tapers_at_rim_and_preserves_exposed_lengths() {
+    let src = cap_input();
+    let out = fit::fit(&src.scalp,&src.cap,&src.hair).unwrap();
+    assert!((out.points[0].x-6.8).abs()<0.001);
+    assert_eq!(out.pins[0],1.);
+    assert!(out.pins[1]>0. && out.pins[1]<1.);
+    assert!(out.points[1].y<9. && out.points[1].y>4.);
+    assert_eq!(out.pins[2],0.);
+    assert_eq!(out.points[2],src.hair[2]);
+    assert_eq!(out.pins[3],1.);
+    assert_eq!(out.points[3],src.hair[3]);
+    assert_eq!(out.covered,2);
+    assert_eq!(out.moved,2);
+    assert!(out.peak<4.);
+}
+
+#[test]
+fn invalid_inputs_and_uncovered_gear_fall_back() {
+    let mut src = cap_input();
+    let bad = |cap: &fit::Surface| fit::fit(&src.scalp,cap,&src.hair).is_none();
+    assert!(bad(&fit::Surface::default()));
+    assert!(bad(&cylinder(1.,2.,6.,false)));
+    let mut visor = cylinder(2.,7.,6.,true);
+    visor.triangles.truncate(12);
+    assert!(bad(&visor));
+    let mut invalid = cylinder(2.,7.,6.,true);
+    invalid.triangles.push([0,1,usize::MAX]);
+    assert!(bad(&invalid));
+    invalid.triangles = vec![[0,0,0]];
+    assert!(bad(&invalid));
+    for hair in [&[][..], &[Vec3::X*40.], &[Vec3::splat(f32::NAN)], &[-Vec3::X*10.]] {
+        assert!(fit::fit(&src.scalp,&src.cap,hair).is_none());
+    }
+    src.scalp.vertices[0].y = f32::INFINITY;
+    assert!(fit::fit(&src.scalp,&src.cap,&src.hair).is_none());
+}
+
+#[test]
+fn cache_requires_identical_surfaces_transforms_and_parts() {
+    let mut cache = static_mesh::Cache::default();
+    assert!(!cache.switch(true));
+    cache.has_hat = true;
+    assert!(!cache.resolve(cap_input()).unwrap().1);
+    for _ in 0..6 { assert!(cache.resolve(cap_input()).unwrap().1); }
+    for n in 0..6 {
+        let mut src = cap_input();
+        match n {
+            0 => src.scale = 0.98,
+            1 => src.parts[0].0 = Mat4::from_translation(Vec3::Z),
+            2 => src.hair[0].x += 0.2,
+            3 => src.scalp.vertices[0].x += 0.01,
+            4 => src.cap.vertices[0].x += 0.01,
+            _ => src.parts = vec![(Mat4::IDENTITY,2);2],
+        }
+        assert!(!cache.resolve(src).unwrap().1);
+        assert!(!cache.resolve(cap_input()).unwrap().1);
+    }
+    assert!(cache.switch(false));
+    assert!(cache.switch(true));
+    assert!(!cache.resolve(cap_input()).unwrap().1);
+}
+
+#[test]
+fn bake_keeps_private_rest_shading_and_separate_pin_ranges() {
+    let src = triangle();
+    let t = Mat4::from_translation(Vec3::new(3.,2.,1.));
+    let head = [Vec3::new(3.,2.,2.),Vec3::new(4.,2.,1.),Vec3::new(3.,3.,1.)];
+    let (mesh,state) = static_mesh::bake(&src,t.inverse(),&head,&[1.,0.5,0.]).unwrap();
+    assert_eq!(state.authored[0],[0.,0.,0.]);
+    assert_eq!(state.positions,state.fitted);
+    assert_eq!(state.fitted[0],[0.,0.,1.]);
+    assert_eq!(state.fitted[2],state.authored[2]);
+    let piece = static_mesh::FittedPiece { original: Handle::default(), state };
+    assert_eq!(piece.state.pins,[1.,0.5,0.]);
+    assert_eq!(piece.original, Handle::default());
+    assert_eq!(mesh.get_aabb().unwrap().center.z,0.5);
+    assert_eq!(src.get_aabb().unwrap().center.z,0.);
+    assert_ne!(mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().get_bytes(),
+               src.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().get_bytes());
+    assert!(static_mesh::bake(&src,t,&head,&[1.;2]).is_none());
+    assert!(static_mesh::bake(&src,t,&head,&[f32::NAN;3]).is_none());
+    assert!(static_mesh::bake(&src,Mat4::NAN,&head,&[1.;3]).is_none());
+}
+
+#[test]
+fn scalp_blends_bind_joints_and_rejects_missing_weights() {
+    let mut mesh = triangle();
+    assert!(static_mesh::scalp(&mesh,&[]).is_none());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX,VertexAttributeValues::Uint16x4(vec![[0,1,0,0];3]));
+    mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT,vec![[0.25,0.75,0.,0.];3]);
+    let palette = [Mat4::IDENTITY,Mat4::from_translation(Vec3::X*4.)];
+    assert!(static_mesh::scalp(&mesh,&palette[..1]).is_none());
+    let surface = static_mesh::scalp(&mesh,&palette).unwrap();
+    assert_eq!(surface.vertices[0],Vec3::X*3.);
+    assert_eq!(surface.triangles,vec![[0,1,2]]);
+}
