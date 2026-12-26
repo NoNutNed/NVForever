@@ -2765,6 +2765,9 @@ fn collect_footsteps(mut steps: MessageReader<crate::anim_sounds::PlayerFootstep
 #[path = "player_sequence_pose_aid.rs"]
 mod sequence_pose_aid;
 
+#[path = "player_body/hair_probe.rs"]
+mod hair_probe;
+
 #[path = "player_body/mirror_legs.rs"]
 mod mirror_legs;
 #[path = "player_body/sights_shot.rs"]
@@ -2797,6 +2800,7 @@ fn toggle_iron_sights(input: nvf_play::bindings::ControlInput, mut body: ResMut<
 
 impl Plugin for PlayerBodyPlugin {
     fn build(&self, app: &mut App) {
+        hair_probe::install(app);
         crate::idles::install_inspect_cancellation(app);
         crate::idles::install_activate_idle_hold(app);
         // Furniture (`furniture.rs`) says what the body plays before it is posed.
@@ -3188,6 +3192,12 @@ fn ensure_body(
             debug!("player body: rebuilt for ResetPipboyManager");
         } else if force_body {
             debug!("player body: rebuilt for ReloadEquippedModels ({equip_mask:#x})");
+        }
+        if hair_probe::enabled() {
+            let previous = state.body.as_ref();
+            info!("hair probe rebuild initial={} equipment={} model={} fp_body={} look={look_due} update3d={update_3d} pipboy={pipboy_reset} reload={equip_mask:#x}",
+                previous.is_none(), previous.is_some_and(|b| b.worn != worn), previous.is_some_and(|b| b.biped_models != biped_models),
+                previous.is_some_and(|b| b.first_person_body != fp_body));
         }
         let old = state.body.take();
         if let Some(old) = &old {
@@ -4195,6 +4205,9 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         }
     }
     let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
+    if view == View::Third && hair_probe::enabled() {
+        hair_probe::capture(commands, a, &skel, &spawned, &uses, &part_index, &hide, &slots);
+    }
     for (&entity, &part) in spawned.drawn.iter().zip(&spawned.part_of) {
         if slots[part] != 0 {
             commands.entity(entity).insert(BipedShape::new(slots[part]));
@@ -5923,6 +5936,9 @@ fn show_rigs(body: &mut Body, commands: &mut Commands, visibility: &mut Query<&m
         }
         for p in &third.weapon_parts {
             commands.entity(p.entity).insert(Seen::layer(seen.weapon_part(p)));
+        }
+        if hair_probe::enabled() {
+            info!("hair probe {:?} first={first} hidden={hidden} camera={seen:?}", third.root);
         }
         third.seen = Some(seen);
         debug!("player body: the camera sees {seen:?} of the body");
