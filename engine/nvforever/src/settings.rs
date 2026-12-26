@@ -77,6 +77,31 @@ pub fn register(app: &mut App) {
     let has_npc_diagonal = app.world().contains_resource::<NpcDiagonalSettings>();
     let has_nav = app.world().contains_resource::<NavState>();
     let has_body = app.world().contains_resource::<PlayerBody>();
+    if let Some(mut times) = app.world_mut().get_resource_mut::<crate::attack_anims::AttackTimes>() {
+        times.creature_melee = std::env::var("NVFOREVER_CREATURE_MELEE").as_deref() == Ok("1");
+        drop(times);
+        add_setting(
+            app,
+            Setting {
+                key: "creature-melee-restoration",
+                group: GROUP_MENUS,
+                label: "Creature melee restoration",
+                note: "Dogs, coyotes, geckos, feral ghouls, deathclaws and mole rats commit to melee attacks. Takes effect on the next attack.",
+                switches: "",
+                get: |w| w.resource::<crate::attack_anims::AttackTimes>().creature_melee,
+                set: |w, on| {
+                    let mut times = w.resource_mut::<crate::attack_anims::AttackTimes>();
+                    if times.creature_melee != on {
+                        times.creature_melee = on;
+                        // Discovery and playable directions depend on the live setting.
+                        times.clear_creature_powers();
+                    }
+                    bevy::log::info!("npc combat: local creature melee commitment enabled = {on}");
+                },
+                slider: None,
+            },
+        );
+    }
     if has_lips {
         add_setting(
             app,

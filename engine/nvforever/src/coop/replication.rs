@@ -340,6 +340,7 @@ pub(super) struct Repl {
     last_sweep: f32,
     /// The NPCs `share_npcs` found this frame, for the actor stream.
     pub host_npcs: Vec<NpcState>,
+    pub swings: HashMap<u32, repl::CreatureSwing>,
     /// The host's: what its NPCs did since the last tick, for the guests near them ([`acts`]).
     pub npc_acts: Vec<nvf_coop::acts::Act>,
     /// A guest's: acts of NPCs no pose came of yet, and when they were heard.
@@ -1475,14 +1476,18 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         let eye = [feet[0], feet[1], feet[2] + 120.0];
         for (n, left) in scoped {
             let fights = fighting(&r.attack_seen, n, now);
-            let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks, blocks: n.blocks }.quantised();
+            let pose = ActorPose { swing: r.swings.get(&n.reference).copied(), reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks, blocks: n.blocks }.quantised();
             let d = (n.feet[0] - feet[0]).hypot(n.feet[1] - feet[1]);
             let hz = repl::pose_hz_for(d, repl::in_view(eye, yaw, n.feet), fights);
             let go = match sent.get(&n.reference) {
                 None => true,
                 Some(s) => {
                     let age = now - s.at;
-                    (left.is_some() && s.left.is_none()) || (age + 1e-3 >= 1.0 / hz && s.pose != pose) || age + 1e-3 >= sent_again(fights && left.is_none(), d)
+                    let last = &s.pose;
+                    // A fast body gun can fire between two pose samples.
+                    let body_pulse = last.attacks != pose.attacks && n.weapon != 0
+                        && aw.and_then(|a| a.actors.weapons.get(&FormId(n.weapon))).is_some_and(|w| w.embedded);
+                    body_pulse || (pose.swing.is_some() && (last.attacks != pose.attacks || last.swing.map(|s| s.kind) != pose.swing.map(|s| s.kind))) || (left.is_some() && s.left.is_none()) || (age + 1e-3 >= 1.0 / hz && s.pose != pose) || age + 1e-3 >= sent_again(fights && left.is_none(), d)
                 }
             };
             if go {
@@ -1841,6 +1846,11 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         info!("co-op trace: {:08X} pose heard at {now:.3}: ({:.0}, {:.0}, {:.0})", p.reference, n.feet[0], n.feet[1], n.feet[2]);
                     }
                     let t = coop.npcs.entry(p.reference).or_default();
+                    if let Some(swing) = p.swing {
+                        t.note_swing(now, p.attacks, swing);
+                    } else if t.swing.is_some_and(|(serial, _, _)| serial != p.attacks) || s.dead {
+                        t.swing = None;
+                    }
                     for (a, at) in r.early_acts.extract_if(.., |(a, _)| a.who == nvf_coop::acts::Who::Npc(p.reference)) {
                         t.acts.told(&a, at);
                     }
@@ -2852,11 +2862,14 @@ const SHOTS_IN_MAX: usize = 64;
 /// [`repl::SHOT_GAP`] for one shooter and projectile ([`shots_for`]). A projectile exists only in its
 /// shooter's game, so a guest saw the muzzle flash alone. A guest's own: nothing goes (its
 /// shots reach the host as hits, and the other guests see them as a flash).
-pub(super) fn shots_out(mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::combat::Combat>>, time: Res<Time>) {
+pub(super) fn shots_out(
+    mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::combat::Combat>>, time: Res<Time>,
+    times: Option<Res<crate::attack_anims::AttackTimes>>, mut fired: MessageReader<nvf_play::combat::ShotFired>,
+) {
     let Some(mut combat) = combat else { return };
     let launched = combat.take_launched();
     let Some(link) = coop.link.as_ref() else { return };
-    if launched.is_empty() || !link.is_host() || !coop.peers.values().any(|p| !p.lost) {
+    if !link.is_host() || !coop.peers.values().any(|p| !p.lost) {
         return;
     }
     // A guest's stand-in fires in this world too: that guest has its shot already.
@@ -2864,6 +2877,18 @@ pub(super) fn shots_out(mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::
     let coop = &mut *coop;
     let sent = shots_for(&launched, &theirs, &mut coop.repl.shot_gate, time.elapsed_secs(), std::time::Instant::now());
     coop.repl.shots.extend(sent);
+    // Instant rays have no flight in take_launched. Send their actual
+    // discharge too, under the same shooter/projectile bandwidth gate.
+    if times.as_deref().is_some_and(|t| t.creature_melee) {
+        for f in fired.read() {
+            let (Some(origin), Some(dir)) = (f.at, f.dir) else { continue };
+            if f.shooter == FormId::PLAYER_REF || theirs.contains(&f.shooter.0)
+                || !combat.forms.weapons.get(&f.weapon).is_some_and(|w| w.embedded)
+                || launched.iter().any(|l| l.shooter == f.shooter && l.projectile == f.projectile)
+                || !coop.repl.shot_gate.allow(f.shooter.0, f.projectile.0, time.elapsed_secs()) { continue; }
+            coop.repl.shots.push(Shot { projectile: f.projectile.0, weapon: f.weapon.0, shooter: f.shooter.0, origin, dir, age_ms: 0 });
+        }
+    }
 }
 
 /// The wire shots for the `launched` ones of this game: not a guest's stand-in's (`theirs`:
@@ -2880,10 +2905,29 @@ fn shots_for(launched: &[nvf_play::combat::Launch], theirs: &[u32], gate: &mut S
 /// A guest's: the shots the host sent, drawn here as this game's own flights would be
 /// but for show only, with no hit and no damage ([`nvf_play::remote_shot`]); they land as
 /// the weapon's impact where they meet the guest's world.
-pub(super) fn shots_in(mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::combat::Combat>>) {
+pub(super) fn shots_in(
+    mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::combat::Combat>>,
+    times: Option<Res<crate::attack_anims::AttackTimes>>, mut fired: MessageWriter<nvf_play::combat::ShotFired>,
+    sfx: Option<Res<Sfx>>, listener: Option<Res<Player>>, second: Option<Res<SecondListener>>, mut sounds: MessageWriter<PlaySound>,
+) {
     let shots = std::mem::take(&mut coop.repl.shots_in);
     let Some(mut combat) = combat else { return };
     for s in shots {
+        let w = FormId(s.weapon);
+        if times.as_deref().is_some_and(|t| t.creature_melee)
+            && combat.forms.weapons.get(&w).is_some_and(|ws| ws.embedded)
+            && combat.forms.chain(w, None).and_then(|c| c.projectile) == Some(FormId(s.projectile)) {
+            // The flight, sound and flash all follow the same confirmed
+            // launch. Never run a guest-side firing or damage cycle.
+            if let Some(snd) = shot_sound(sfx.as_deref(), listener.as_deref(), second.as_deref(), w, [s.origin[0], s.origin[1], s.origin[2] - GUN_HEIGHT]) {
+                sounds.write(snd);
+            }
+            fired.write(nvf_play::combat::ShotFired {
+                projectile: FormId(s.projectile), weapon: w, shooter: FormId(s.shooter),
+                at: Some(s.origin), dir: Some(s.dir), mods: 0,
+            });
+            if traced(s.shooter) { info!("body guest launch actor={:08X} weapon={w}", s.shooter); }
+        }
         combat.show_remote_shot(shot_remote(&s));
     }
 }
@@ -3205,7 +3249,7 @@ mod tests {
         r.refresh_actor_area(1, place, [100.0, 100.0, 0.0]);
         r.poses.entry(1).or_default().insert(9, SentActor {
             at: 0.0,
-            pose: ActorPose { reference: 9, feet: [500.0, 100.0, 0.0], heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 },
+            pose: ActorPose { swing: None, reference: 9, feet: [500.0, 100.0, 0.0], heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 },
             left: None,
         });
         r.refresh_actor_area(1, place, [110.0, 100.0, 0.0]);

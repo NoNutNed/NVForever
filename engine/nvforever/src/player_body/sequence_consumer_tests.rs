@@ -224,6 +224,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
 
 fn neutral_frame(dt: f32) -> Frame {
     Frame {
+        step_attack: false,
         inertia: false,
         pipboy_manual: false,
         crouch_jump: false,

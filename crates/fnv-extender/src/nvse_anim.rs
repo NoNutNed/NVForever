@@ -139,6 +139,8 @@ impl NvseAnimGame for Game<'_> {
             } else {
                 self.script_sequence_clock(actor, first) + sequence.clock_offset
             }
+        } else if let Some(attack) = self.knvse.natural_attacks.get(&actor).filter(|c| !first && same(&c.path, path)) {
+            f64::from(attack.time)
         } else if let Some(pose) = self.knvse.pipboy_sequence.as_ref()
             .filter(|pose| actor == FormId::PLAYER_REF && first && pose.path == key)
         {
@@ -275,6 +277,9 @@ impl NvseAnimOwn for Game<'_> {
     fn playing_sequences_for(&self, a: FormId, first: bool) -> Vec<String> {
         let current = a != FormId::PLAYER_REF || first == self.senses.first_person;
         let mut v: Vec<String> = self.senses.anim.get(&a).filter(|_|current).and_then(|s| s.clip.clone()).into_iter().collect();
+        if let Some(attack) = self.knvse.natural_attacks.get(&a).filter(|_| !first) {
+            v.push(attack.path.to_string());
+        }
         let mut active:Vec<_> = self.anim_paths.sequences.iter().filter(|((actor,view,_),s)|*actor==a && *view==first && s.stopped.is_none()).map(|(_,s)|s).collect();
         active.sort_by_key(|s|s.serial);
         v.extend(active.into_iter().map(|s|s.path.clone()));
@@ -428,6 +433,22 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getplayinganimsequencepaths" => {
             let mut v: Vec<XVal> = g.senses.anim.get(&a).and_then(|s| s.clip.clone()).into_iter().map(XVal::Str).collect();
             v.resize(8, XVal::Str(String::new()));
+            // Original runway samples place the active melee sequence in
+            // slot four while locomotion remains visible independently.
+            if let Some(attack) = g.knvse.natural_attacks.get(&a) {
+                if let (Some(idle), XVal::Str(body)) = (&attack.layers[0], &v[0]) {
+                    if !body.is_empty() && !same(body, idle) {
+                        v[1] = v[0].clone();
+                        v[0] = XVal::Str(idle.to_string());
+                    }
+                }
+                v[4] = XVal::Str(attack.path.to_string());
+                for (slot, layer) in v[5..7].iter_mut().zip(&attack.layers[1..]) {
+                    if let Some(path) = layer {
+                        *slot = XVal::Str(path.to_string());
+                    }
+                }
+            }
             list(g, v)
         }
         "getactiveanims" => {
@@ -440,12 +461,16 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let want = text(args, 0);
             let pipboy = a == FormId::PLAYER_REF && want.eq_ignore_ascii_case("pipboy") && g.knvse.pipboy_sequence.is_some();
             let locomotion = g.senses.anim.get(&a).and_then(|s| s.group).is_some_and(|gr| gr.eq_ignore_ascii_case(&want));
-            XVal::Num(f64::from(u8::from(pipboy || locomotion)))
+            let attacking = g.knvse.natural_attacks.get(&a).is_some_and(|c| c.group.eq_ignore_ascii_case(&want));
+            XVal::Num(f64::from(u8::from(pipboy || locomotion || attacking)))
         }
         "getanimationsbyanimgroup" => {
             let want = text(args, 0);
             let st = g.senses.anim.get(&a);
-            let v = st.filter(|s| s.group.is_some_and(|gr| gr.eq_ignore_ascii_case(&want))).and_then(|s| s.clip.clone()).into_iter().map(XVal::Str).collect();
+            let mut v: Vec<_> = st.filter(|s| s.group.is_some_and(|gr| gr.eq_ignore_ascii_case(&want))).and_then(|s| s.clip.clone()).into_iter().map(XVal::Str).collect();
+            if let Some(c) = g.knvse.natural_attacks.get(&a).filter(|c| c.group.eq_ignore_ascii_case(&want)) {
+                v.push(XVal::Str(c.path.to_string()));
+            }
             list(g, v)
         }
         _ => return None,

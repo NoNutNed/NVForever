@@ -377,6 +377,11 @@ pub fn call_ext(g: &mut Game, name: &str, subject: Option<FormId>, args: &[fnv_s
 /// to his greeting only once `IsAnimPlaying SpecialIdle` has read 1 and then 0 (#7636).
 pub fn is_anim_playing(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let on = ctx.subject()?;
+    if let Some(attack) = g.knvse.natural_attacks.get(&on) {
+        if group_code(a, 0).is_none_or(|want| g.anim_group_code(attack.group) == Some(want)) {
+            return yes(true);
+        }
+    }
     if let Some(playing) = g.anims.playing(on) {
         return yes(group_code(a, 0).is_none_or(|want| playing == want));
     }

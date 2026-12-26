@@ -172,7 +172,7 @@ pub struct PlayAttack {
 /// weapon's stance prefix, and the attack group an unarmed attack effect may name (EAMT
 /// "AttackPower", "AttackForwardPower") [observed: the radscorpion's clips, the `_male`
 /// power clips; documented: the groups, schema gameplay.json 92 and 93]. People have all
-/// five (docs/spec-notes/combat-rules.md §10.1); creatures' are looked for in the first two.
+/// five (docs/spec-notes/combat-rules.md §10.1). Restoration probes all five for creatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Power {
     Normal,
@@ -182,8 +182,41 @@ pub enum Power {
     Right,
 }
 
+fn natural_group(name: &str, path: &str) -> Option<&'static str> {
+    let file = path.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
+    let stem = file.trim_end_matches(".kf").trim_start_matches("h2h");
+    let group = [name, stem].into_iter().find_map(|s| {
+        let base = s.split('_').next()?;
+        Power::ALL.into_iter().map(Power::group).chain(["AttackLeft", "AttackRight"])
+            .find(|group| group.eq_ignore_ascii_case(base))
+    });
+    group
+}
+
+#[test]
+fn natural_group_uses_bound_variant() {
+    assert_eq!(natural_group("AttackRight__MidBite", "h2hattackleft.kf"), Some("AttackRight"));
+    assert_eq!(natural_group("", r"Dog\h2hattackforwardpower.kf"), Some("AttackForwardPower"));
+    assert_eq!(natural_group("AttackLeftPower", ""), Some("AttackLeftPower"));
+    assert_eq!(natural_group("Idle", "idle.kf"), None);
+}
+
+// Match the local player rule in fnv_combat::melee. NPCs, including
+// the ones replayed on a guest, keep their original selector.
+fn uses_power_override(power: Power, remote_player: bool) -> bool {
+    power == if remote_player { Power::Forward } else { Power::Normal }
+}
+
+#[test]
+fn remote_player_and_npc_overrides_follow_their_own_direction() {
+    for p in Power::ALL {
+        assert_eq!(uses_power_override(p, true), p == Power::Forward);
+        assert_eq!(uses_power_override(p, false), p == Power::Normal);
+    }
+}
+
 impl Power {
-    /// The ones a creature's clips are looked for.
+    /// Default creature power set with restoration off.
     pub const CREATURE: [Power; 2] = [Power::Normal, Power::Forward];
     /// All, in the order of a combat style's shares (normal, forward, back, left, right).
     pub const ALL: [Power; 5] = [Power::Normal, Power::Forward, Power::Back, Power::Left, Power::Right];
@@ -315,10 +348,96 @@ impl Move {
     }
 }
 
+impl AttackTimes {
+    pub(crate) fn clear_creature_powers(&mut self) {
+        self.powers.clear();
+        self.impact_travel.clear();
+        self.evidence.clear();
+        self.profiles.clear();
+        self.ground.clear();
+    }
+
+    pub(crate) fn commits(&self, id: u32, skeleton: &str) -> bool {
+        self.creature_melee && self.ground.contains(&id)
+            && self.profiles.get(&id).is_some_and(|p| p.skeleton == skeleton && !p.normal.is_empty())
+    }
+    pub(crate) fn set_ground(&mut self, id: u32, ground: bool) {
+        let changed = if ground { self.ground.insert(id) } else { self.ground.remove(&id) };
+        if changed {
+            self.invalidate(id);
+        }
+    }
+    fn invalidate(&mut self, id: u32) {
+        self.profiles.remove(&id);
+        self.powers.remove(&id);
+        self.evidence.remove(&id);
+        self.impact_travel.remove(&id);
+    }
+}
+
+#[derive(Default)]
+struct NaturalProfile {
+    skeleton: String,
+    normal: Vec<String>,
+    powers: [Option<String>; 5],
+}
+
+#[test]
+fn stationary_custom_rig_needs_a_ground_actor_and_bound_normal() {
+    let mut times = AttackTimes::default();
+    let rig = "creatures/unknown/other.nif";
+    times.creature_melee = true;
+    times.set_ground(1, true);
+    times.profiles.insert(1, NaturalProfile { skeleton: rig.into(), ..Default::default() });
+    assert!(!times.commits(1, rig));
+    times.profiles.get_mut(&1).unwrap().normal.push("h2hattackleft.kf".into());
+    assert!(times.commits(1, rig));
+    assert!(!times.commits(1, "other"));
+    times.creature_melee = false;
+    assert!(!times.commits(1, rig));
+    times.creature_melee = true;
+    times.set_ground(1, false);
+    assert!(!times.commits(1, rig));
+}
+
+/// Raw KF evidence, independent of combat policy. A bound stationary attack
+/// and a missing clip must remain distinguishable. Never store synthetic Hit times.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PowerEvidence {
+    hit: Option<f32>,
+    forward: Option<f32>,
+}
+
+impl PowerEvidence {
+    fn sample(key: Option<f32>, length: f32, travel: impl FnOnce(f32) -> Option<f32>) -> Self {
+        let hit = key.filter(|&t| length.is_finite() && t > 0.0 && t <= length);
+        let forward = hit.and_then(travel).filter(|v| v.is_finite());
+        Self { hit, forward }
+    }
+}
+
+#[test]
+fn power_evidence_preserves_stationary_and_missing_motion() {
+    for key in [None, Some(0.0), Some(f32::NAN), Some(1.1)] {
+        assert_eq!(PowerEvidence::sample(key, 1.0, |_| panic!()).hit, None);
+    }
+    for motion in [None, Some(0.0), Some(-3.0), Some(45.0)] {
+        let e = PowerEvidence::sample(Some(0.5), 1.0, |_| motion);
+        assert_eq!(e, PowerEvidence { hit: Some(0.5), forward: motion });
+    }
+    assert_eq!(PowerEvidence::sample(Some(1.0), 1.0, |_| Some(f32::NAN)).forward, None);
+}
+
 /// When each actor's next blow lands into its attack clip (its `Hit` key), seconds:
 /// `npc_combat` delays the blow's damage by it.
 #[derive(Resource, Default)]
 pub struct AttackTimes {
+    pub(crate) creature_melee: bool,
+    profiles: HashMap<u32, NaturalProfile>,
+    ground: std::collections::HashSet<u32>,
+    evidence: HashMap<u32, [Option<PowerEvidence>; 5]>,
+    /// Forward root travel by Hit in Power::ALL order, before scale.
+    pub(crate) impact_travel: HashMap<u32, [f32; 5]>,
     pub hit: HashMap<u32, f32>,
     /// The power attacks each fighting creature has clips for, with when each lands
     /// (its clip's `Hit` key), seconds.
@@ -345,6 +464,9 @@ pub struct AttackTimes {
 /// One attack clip playing.
 #[derive(Debug, Clone)]
 pub struct Attack {
+    /// Built-in creature weapon and first launch time on this bound clip.
+    pub(crate) body_shot: Option<(FormId, f32)>,
+    committed: bool,
     pub clip: Arc<BoundClip>,
     pub up: Option<Arc<BoundClip>>,
     pub down: Option<Arc<BoundClip>>,
@@ -393,7 +515,59 @@ pub fn head_only(bound: &BoundClip, names: &[Option<String>]) -> Option<BoundCli
     (!tracks.is_empty() && tracks.len() < bound.tracks.len()).then(|| BoundClip { clip: bound.clip.clone(), tracks, root: None, root_track: None, carried: None, hold_xy: None, unbound: Default::default() })
 }
 
+fn throw_at(key: f32, clip_length: f32, duration: f32) -> f32 {
+    (key / clip_length.max(0.001)).clamp(0.0, 1.0) * duration
+}
+
+// ClipKeys handles multiline keys, Fire, Hit and Release. An absent or
+// unusable cue preserves immediate fire rather than inventing a delay.
+fn body_key(keys: &[(f32, String)], start: f32, len: f32) -> f32 {
+    ClipKeys::parse(keys).hit.map(|t| t - start)
+        .filter(|t| *t > 0.0 && *t < len).unwrap_or(0.0)
+}
+
+// Fire and Loop bound the repeating part of an automatic attack. Age
+// is quantised in milliseconds. A fresh windup always starts at zero.
+fn burst_position(ms: u16, (from, to): (f32, f32)) -> Option<f32> {
+    let age = f32::from(ms) * 0.001;
+    (ms != 0 && age + 0.0005 >= from && to > from)
+        .then(|| if age >= to { from } else { age.max(from) })
+}
+
+#[test]
+fn burst_updates_do_not_replay_spinup() {
+    let bounds = (1.2, 2.133);
+    assert_eq!(burst_position(0, bounds), None);
+    assert_eq!(burst_position(850, bounds), None);
+    assert!((burst_position(1500, bounds).unwrap() - 1.5).abs() < 1e-5);
+    assert_eq!(burst_position(2134, bounds), Some(1.2));
+}
+
+#[test]
+fn body_key_uses_the_first_launch_cue() {
+    for k in ["Fire", "Hit", "Release", "Blend:4\nFire"] {
+        let keys = [(1.25, k.to_string()), (1.75, "Loop".into())];
+        assert_eq!(body_key(&keys, 1.0, 2.0), 0.25);
+    }
+    assert_eq!(body_key(&[], 0.0, 1.0), 0.0);
+    assert_eq!(body_key(&[(4.0, "Hit".into())], 1.0, 2.0), 0.0);
+}
+
 impl Attack {
+    pub(crate) fn sustaining(&self, weapon: FormId) -> bool {
+        self.body_shot.is_some_and(|(w, key)| w == weapon && self.t >= key)
+            && self.repeat.is_some_and(|(_, end)| self.t < end && self.since <= LOOP_HOLD)
+    }
+
+    // Use the bound animation, including replacements and playback speed.
+    pub(crate) fn throw_at(&self) -> f32 {
+        let clip = &self.clip.clip;
+        let key = release_time(&clip.text_keys, clip.start).or_else(|| hit_time(&self.clip))
+            .unwrap_or_else(|| clip.length() * 0.5);
+        throw_at(key, clip.length(), self.len)
+    }
+
+
     /// GetAnimAction's code for it (`fnv_game::anim_state`), `dt` being the step the clip
     /// was advanced by this frame: a reload 9, its opening clip 17 when the weapon loads
     /// round by round (`AnimAction::ReloadOpen`, hypothesis), a blocked blow's recoil 8, a block's
@@ -439,6 +613,10 @@ pub type HeldShot = (Arc<BoundClip>, Option<Arc<BoundClip>>, Option<Arc<BoundCli
 /// the attack playing (read by `locomotion::drive`).
 #[derive(Component, Debug, Clone, Default)]
 pub struct CombatPose {
+    pub(crate) creature_swing: Option<nvf_coop::repl::CreatureSwing>,
+    replayed_swing: bool,
+    remote_melee_rate: Option<f32>,
+    motion_release: Option<f32>,
     /// The stance (`2hh`, `1hm` …) whose clips the aim's forms, the crouched aim and the
     /// block idle below were loaded for: a change of weapon to another stance loads them
     /// again (#5856: a trooper that drew a knife first held its minigun with the knife's
@@ -471,6 +649,7 @@ pub struct CombatPose {
     /// pose after the fight.
     pub fighting: bool,
     pub attack: Option<Attack>,
+    pub(crate) natural_attack: Option<fnv_game::anim_state::NaturalAttack>,
     /// [design, #2512] The advanced attack/reload visibility sample, including the exact
     /// end on its last frame; consumed by `weapons::reparent` after locomotion.
     pub weapon_visibility: Option<(Arc<BoundClip>, f32)>,
@@ -601,7 +780,7 @@ impl CombatPose {
             return;
         };
         let before = a.t;
-        a.t += dt;
+        a.t += dt * self.remote_melee_rate.unwrap_or(1.0);
         a.since += dt;
         // Its root's travel is the actor's (a carried clip's, `BoundClip::carried`).
         self.travel += a.clip.travel(before, a.t);
@@ -617,7 +796,7 @@ impl CombatPose {
             self.attack = None;
             return self.layers_held(player, w, variant);
         }
-        let fade_in = if a.fade_in { ((a.t - a.repeat.map_or(0.0, |r| r.0)).max(0.0) / FADE_IN).min(1.0) } else { 1.0 };
+        let fade_in = if a.fade_in { ((a.t - if a.body_shot.is_some() { 0.0 } else { a.repeat.map_or(0.0, |r| r.0) }).max(0.0) / FADE_IN).min(1.0) } else { 1.0 };
         // A shot does not fade out at its end: it is held there (module notes).
         let fade = fade_in * if shot { 1.0 } else { ((a.len - a.t) / FADE_OUT).min(1.0) };
         let phase = (a.t / a.len.max(1e-3)).min(0.999);
@@ -637,6 +816,33 @@ impl CombatPose {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ClipsBound;
+
+// Match only among the local skeleton's attack clips. Never accept a file path from a peer.
+fn variant_tag(path: &str) -> u32 {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).bytes()
+        .fold(2166136261, |tag, c| (tag ^ u32::from(c.to_ascii_lowercase())).wrapping_mul(16777619))
+}
+
+// Script-selected replacements can share a filename and have different fire keys.
+fn ranged_tag(path: &str) -> u32 {
+    fnv_vfs::normalize(path).bytes()
+        .fold(2166136261, |tag, c| (tag ^ u32::from(c)).wrapping_mul(16777619))
+}
+
+#[test]
+fn ranged_tag_includes_override_folder() {
+    assert_eq!(ranged_tag(r"a\Fire.kf"), ranged_tag(r"A\fire.kf"));
+    assert_ne!(ranged_tag(r"a\fire.kf"), ranged_tag(r"b\fire.kf"));
+}
+
+#[test]
+fn strike_tag_keeps_variants_distinct() {
+    assert_eq!(variant_tag(r"dog\H2HAttackLeft.kf"), variant_tag("h2hattackleft.kf"));
+    assert_ne!(variant_tag("h2hattackleft.kf"), variant_tag("h2hattackleft_b.kf"));
+}
+
 pub struct AttackAnimsPlugin;
 
 impl Plugin for AttackAnimsPlugin {
@@ -648,7 +854,7 @@ impl Plugin for AttackAnimsPlugin {
             .init_resource::<AttackTimes>()
             .init_resource::<AttackClips>()
             .init_resource::<AttackTravel>()
-            .add_systems(Update, (start.after(crate::npc_combat::fight).after(crate::use_weapon::shoot), carry.after(crate::locomotion::drive)))
+            .add_systems(Update, (start.in_set(ClipsBound).after(crate::npc_combat::fight).after(crate::use_weapon::shoot), carry.after(crate::locomotion::drive)))
             .add_systems(PostUpdate, grip_check.after(TransformSystems::Propagate))
             .add_systems(Last, report);
     }
@@ -658,10 +864,12 @@ impl Plugin for AttackAnimsPlugin {
 /// skeleton folder, and whose turn is next.
 #[derive(Resource, Default)]
 struct AttackClips {
+    ranged_overrides: HashMap<String, Vec<String>>,
     bound: HashMap<(String, String), Option<Arc<BoundClip>>>,
     /// The blows' clips that carry their actor, by the same key ([`AttackClips::carried`]).
     carried: HashMap<(String, String), Arc<BoundClip>>,
     creature: HashMap<String, Vec<String>>,
+    natural_paths: HashMap<String, Vec<String>>,
     /// A body weapon's attack clips by (skeleton folder, stance prefix) ([`body_attack_names`]).
     body: HashMap<(String, String), Vec<String>>,
     turn: HashMap<u32, usize>,
@@ -837,7 +1045,10 @@ fn start(
     files: Option<Res<crate::anim_paths::ActorAnimFiles>>,
 ) {
     if let Some(f) = files.filter(|f| f.is_changed()) {
-        clips.files.clone_from(&f.0);
+        if clips.files != f.0 {
+            times.clear_creature_powers();
+            clips.files.clone_from(&f.0);
+        }
     }
     // Who is in an attack now: their body blocks hold still (module notes).
     if let Some(mut b) = blocks {
@@ -947,17 +1158,65 @@ fn start(
             times.reloads.insert(id, (w, timing));
         }
         // A creature's power attacks, once (module notes).
-        let creature_rig = hold.is_none() && facts.creature;
+        let natural = times.creature_melee && times.ground.contains(&id);
+        let creature_rig = hold.is_none() && (natural || rig.skeleton.to_ascii_lowercase().contains("creatures"));
+        if times.profiles.get(&id).is_some_and(|p| !creature_rig || p.skeleton != rig.skeleton) {
+            times.invalidate(id);
+        }
         if creature_rig && !times.powers.contains_key(&id) {
-            let found: Vec<(Power, f32)> = Power::CREATURE
-                .into_iter()
-                .filter_map(|p| clips.bind(&mut ctx, id, &rig.skeleton, &skel, &format!("{folder}\\{}", p.clip())).map(|c| (p, hit_time(&c).unwrap_or(DEFAULT_HIT).min(c.clip.length().max(0.05)))))
-                .collect();
+            let mut profile = NaturalProfile { skeleton: rig.skeleton.clone(), ..Default::default() };
+            let mut paths = Vec::new();
+            if times.creature_melee && times.ground.contains(&id) {
+                paths = clips.natural_paths.entry(folder.clone()).or_insert_with(|| {
+                    let prefix = format!("{folder}\\");
+                    let mut files = ctx.models.data.vfs.paths(|p| p.starts_with(&prefix) && p.ends_with(".kf") && p.contains("h2hattack"));
+                    files.sort();
+                    files
+                }).clone();
+                for name in body_attack_names(&paths, &folder, "h2h") {
+                    if !natural_normal(&name) { continue; }
+                    let Some(c) = clips.bind(&mut ctx, id, &rig.skeleton, &skel, &format!("{folder}\\{name}")) else { continue };
+                    if hit_time(&c).is_some_and(|t| t > 0.0 && t <= c.clip.length() && c.clip.length().is_finite()) {
+                        profile.normal.push(name);
+                    }
+                }
+            }
+            let enabled = !profile.normal.is_empty();
+            let mut evidence = [None; 5];
+            let mut found = Vec::new();
+            for p in Power::ALL {
+                if !enabled && !Power::CREATURE.contains(&p) { continue; }
+                let base = p.clip();
+                let mut names = vec![base.clone()];
+                if enabled {
+                    let stem = format!("{}_", base.to_ascii_lowercase().trim_end_matches(".kf"));
+                    for path in &paths {
+                        let Some(rest) = path.strip_prefix(folder.as_str()).and_then(|s| s.strip_prefix('\\')) else { continue };
+                        let name = rest.strip_prefix("specialanims\\").unwrap_or(rest);
+                        if name.starts_with(&stem) && !name.contains('\\') { names.push(name.into()); }
+                    }
+                }
+                for name in names {
+                    let Some(c) = clips.bind(&mut ctx, id, &rig.skeleton, &skel, &format!("{folder}\\{name}")) else { continue };
+                    let e = PowerEvidence::sample(hit_time(&c), c.clip.length(), |t| {
+                        c.root_track.as_ref().map(|_| c.clip.root_travel(0.0, t).y)
+                    });
+                    evidence[p.index()] = Some(e);
+                    if enabled && e.hit.is_none() { continue; }
+                    profile.powers[p.index()] = Some(name);
+                    found.push((p, if enabled { e.hit.unwrap() } else { hit_time(&c).unwrap_or(DEFAULT_HIT).min(c.clip.length().max(0.05)) }));
+                    break;
+                }
+            }
+            times.profiles.insert(id, profile);
+            let impact = evidence.map(|e| e.and_then(|v| v.forward).unwrap_or_default().max(0.0));
+            times.evidence.insert(id, evidence);
+            times.impact_travel.insert(id, impact);
             times.powers.insert(id, found);
         }
         // A person's power attacks with the melee weapon (or fists) drawn on it, once per
         // weapon (docs/spec-notes/combat-rules.md §10.1).
-        let person_rig = !facts.creature;
+        let person_rig = !natural && !rig.skeleton.to_ascii_lowercase().contains("creatures");
         if person_rig && new_pose.fighting {
             let w = fighters.weapon(id);
             if times.people_powers.get(&id).is_none_or(|(had, _)| *had != w) {
@@ -989,10 +1248,17 @@ fn start(
             }
         }
         for a in mine {
-            let creature = hold.is_none() && a.weapon.is_none() && facts.creature;
-            let found = if creature {
+            let creature = creature_rig && a.weapon.is_none();
+            let replay = fighters.creature_swing(id).filter(|s| creature && a.melee && s.kind != nvf_coop::repl::CREATURE_RANGED && a.kind == if s.kind == nvf_coop::repl::CREATURE_RECOIL { Move::Recoil } else { Move::Attack });
+            // Recoil and block reactions must use their own clips. Selecting
+            // another attack here advanced the variant cycle on the host.
+            let body_weapon = a.weapon.filter(|w| times.creature_melee && !person_rig
+                && a.kind == Move::Attack && !a.melee
+                && combat.as_deref().and_then(|c| c.forms.weapons.get(w)).is_some_and(|ws| ws.embedded));
+            let found = if creature && a.kind == Move::Attack {
                 // The creature's own attack clips, in turn.
-                let list = clips
+                let active = times.commits(id, &rig.skeleton) && a.melee && a.kind == Move::Attack;
+                let mut list = if active { times.profiles[&id].normal.clone() } else { clips
                     .creature
                     .entry(folder.clone())
                     .or_insert_with(|| {
@@ -1005,12 +1271,18 @@ fn start(
                             .map(|p| p[folder.len() + 1..].to_string())
                             .collect()
                     })
-                    .clone();
+                    .clone() };
+                if !active && natural && a.melee && a.kind == Move::Attack {
+                    list.retain(|name| natural_normal(name));
+                }
                 // A power attack plays its own clip; the others go in turn.
                 let k = clips.turn.entry(id).or_insert(0);
                 let n = list.len();
                 take_turn(k, a, n, &mut times.begun);
-                let mut names: Vec<String> = a.power.map(Power::clip).into_iter().collect();
+                let mut names: Vec<String> = a.power.map(|p| {
+                    if active { times.profiles[&id].powers[p.index()].clone().unwrap_or_else(|| p.clip()) }
+                    else { p.clip() }
+                }).into_iter().collect();
                 names.extend((0..n).map(|i| list[(*k + i) % n.max(1)].clone()));
                 if a.power.is_none() {
                     *k = (*k + 1) % n.max(1);
@@ -1018,19 +1290,36 @@ fn start(
                         put_chained_first(&mut names, p);
                     }
                 }
-                clips.first(&mut ctx, id, &rig.skeleton, &skel, folder, &names)
+                if let Some(remote) = replay {
+                    // Include suffix variants even on guests without a local AI profile.
+                    if !names.iter().any(|n| variant_tag(n) == remote.variant) {
+                        let prefix = format!("{folder}\\");
+                        let files = clips.natural_paths.entry(folder.clone()).or_insert_with(|| {
+                            let mut files = ctx.models.data.vfs.paths(|p| p.starts_with(&prefix) && p.ends_with(".kf") && p.contains("h2hattack"));
+                            files.sort();
+                            files
+                        });
+                        names.extend(files.iter().filter(|n| variant_tag(n) == remote.variant)
+                            .filter_map(|n| n.strip_prefix(&prefix).map(str::to_owned)));
+                    }
+                    if let Some(i) = names.iter().position(|n| variant_tag(n) == remote.variant) {
+                        names.swap(0, i);
+                    }
+                }
+                clips.first(&mut ctx, id, &rig.skeleton, &skel, &folder, &names)
             } else {
                 let prefix = weapon_prefix(a.weapon);
                 let stance = if new_pose.crouched { Stance::Sneak } else { Stance::Stand };
-                let names = match a.kind {
+                let mut names = match a.kind {
                     Move::Attack => {
                         let attack = a.weapon.and_then(|w| combat.as_deref().and_then(|c| c.forms.weapons.get(&w))).and_then(|w| w.attack_anim.clone());
                         let stem = attack_stem(attack.as_deref());
                         match (a.power, a.swing) {
                             // A person's power attack: its own clip, crouched first.
                             (Some(p), _) => {
-                                let over = a.weapon.and_then(|w| combat.as_deref()?.forms.weapons.get(&w)?.power_attack_override.clone()).filter(|_| p == Power::Normal);
-                                attack_clips(stance, prefix, over.as_deref().unwrap_or(p.dir().stem()), false)
+                                let over = a.weapon.and_then(|w| combat.as_deref()?.forms.weapons.get(&w)?.power_attack_override.clone())
+                                    .filter(|_| uses_power_override(p, fighters.remote_player(id)));
+                                attack_clips(stance, prefix, fighters.remote_perk(id).or(over.as_deref()).unwrap_or(p.dir().stem()), false)
                             }
                             // A swing: the group named (or the weapon's own), its `_a` or `_b` form.
                             (None, Some(p)) => attack_clips(stance, prefix, &swing_stem(&p.next.map_or(stem, |n| n.stem(p.rolls[1])), p.rolls[0]), false),
@@ -1045,8 +1334,33 @@ fn start(
                         reload.map_or(Vec::new(), |r| if opens { reload_open_clips(stance, prefix, &r).into_iter().chain(reload_clips(stance, prefix, &r)).collect() } else { reload_clips(stance, prefix, &r) })
                     }
                 };
-                let body = hold.is_some_and(|h| h.body) && a.kind == Move::Attack;
-                clips.first(&mut ctx, id, &rig.skeleton, &skel, folder, &names).or_else(|| {
+                // Removing a primary gun can leave the secondary without a
+                // WeaponHold. Use the firing weapon's own embedded flag too.
+                let body = body_weapon.is_some() || (hold.is_some_and(|h| h.body) && a.kind == Move::Attack);
+                // Vanilla cycles through numbered dart clips. The Robobrain's
+                // second arm uses an underscore before "attack". Resolve each
+                // candidate through the normal replacement-aware clip loader.
+                if body && !a.melee && times.creature_melee {
+                    let group = match (folder.rsplit('\\').next(), prefix) {
+                        (Some("blowfly"), "1hp") => Some(("1hpattackright", 3)),
+                        (Some("robobrain"), "2hl") => Some(("2hl_attackright", 2)),
+                        _ => None,
+                    };
+                    if let Some((stem, count)) = group {
+                        let turn = clips.turn.entry(id).or_default();
+                        // A guest can start observing in the middle of the cycle.
+                        let name = |i| if i == 0 { format!("{stem}.kf") } else { format!("{stem}_{}.kf", i + 1) };
+                        let index = fighters.creature_swing(id)
+                            .filter(|s| s.kind == nvf_coop::repl::CREATURE_RANGED)
+                            .and_then(|s| (0..count).find(|&i| ranged_tag(&format!("{folder}\\{}", name(i))) == s.variant))
+                            .unwrap_or(*turn % count);
+                        *turn = (index + 1) % count;
+                        let file = name(index);
+                        names.insert(0, file);
+                        names.push(format!("{stem}.kf"));
+                    }
+                }
+                clips.first(&mut ctx, id, &rig.skeleton, &skel, &folder, &names).or_else(|| {
                     // A creature's body weapon without the people's clip names (Mister
                     // Handy's buzzsaw: `1hmattackright_chop.kf`, `…_stab`, `…_uppercut`):
                     // its stance's attack clips in its folder, in turn (module notes).
@@ -1062,12 +1376,38 @@ fn start(
                     clips.first(&mut ctx, id, &rig.skeleton, &skel, folder, &names)
                 })
             };
-            let Some((path, clip)) = found else {
+            let Some((mut path, mut clip)) = found else {
                 *clips.stats.missing.entry(format!("{folder} {}", if creature { "creature attack".to_string() } else { weapon_prefix(a.weapon).to_string() })).or_default() += 1;
                 continue;
             };
+            // Only consider installed replacements of the resolved body attack.
+            // A missing mod keeps the local clip. No filename comes from the wire.
+            if let Some(shot) = fighters.creature_swing(id).filter(|s| body_weapon.is_some()
+                && s.kind == nvf_coop::repl::CREATURE_RANGED && s.variant != ranged_tag(&path)) {
+                let name = fnv_vfs::normalize(&path).rsplit('\\').next().unwrap_or_default().to_string();
+                let base = format!("{folder}\\{name}");
+                let files = clips.ranged_overrides.entry(name.clone()).or_insert_with(|| {
+                    ctx.models.data.vfs.paths(|p| p.starts_with("meshes\\animgroupoverride\\")
+                        && p.rsplit('\\').next() == Some(name.as_str()))
+                });
+                if let Some(file) = std::iter::once(&base).chain(files.iter()).find(|p| ranged_tag(p) == shot.variant).cloned() {
+                    let key = (rig.skeleton.to_string(), fnv_vfs::normalize(&file));
+                    if let Some(bound) = clips.bound.entry(key).or_insert_with(|| ctx.clip(&file).map(|c| Arc::new(bind_clip(&skel, c)))).clone() {
+                        path = file;
+                        clip = bound;
+                    }
+                }
+            }
+            // A delayed burst update can arrive after the guest has left
+            // the loop. Resume at the host's loop position in that case.
+            let remote_loop = fighters.creature_swing(id).filter(|s| body_weapon.is_some()
+                && s.kind == nvf_coop::repl::CREATURE_RANGED && s.variant == ranged_tag(&path))
+                .and_then(|s| repeat_of(&clip).map(|bounds| (s.age_ms, bounds)));
+            let resume = remote_loop.and_then(|(ms, bounds)| burst_position(ms, bounds));
             // A looping clip still running goes on through this shot (module notes).
-            if let Some(cur) = new_pose.attack.as_mut().filter(|c| c.repeat.is_some() && Arc::ptr_eq(&c.clip, &clip) && c.t < c.len) {
+            if let Some(cur) = new_pose.attack.as_mut().filter(|c| c.repeat.is_some() && Arc::ptr_eq(&c.clip, &clip)
+                && if remote_loop.is_some() { resume.is_some() } else { c.t < c.len && body_weapon.is_none_or(|w| c.sustaining(w)) }) {
+                if let Some(at) = resume { cur.t = at; }
                 cur.since = 0.0;
                 clips.stats.kept += 1;
                 continue;
@@ -1076,18 +1416,20 @@ fn start(
             let reloads = a.kind.reloads();
             // A replacement's own up and down forms where it has them, else the folder's.
             let mut form = |aim: Aim| {
-                let variant = aim_variant(&path, aim);
+                let variant = if natural && creature { natural_aim_variant(&path, aim) } else { aim_variant(&path, aim) };
                 let own = variant.rsplit('\\').next().map(|n| format!("{folder}\\{n}")).filter(|p| *p != variant);
-                clips.bind(&mut ctx, id, &rig.skeleton, &skel, &variant).or_else(|| clips.bind(&mut ctx, id, &rig.skeleton, &skel, own.as_deref()?))
+                let mut bind = |p: &str| clips.bind(&mut ctx, id, &rig.skeleton, &skel, p)
+                    .map(|c| (Some(c), natural.then(|| Arc::<str>::from(crate::anim_state::strip_meshes(p)))));
+                bind(&variant).or_else(|| bind(own.as_deref()?)).unwrap_or_default()
             };
-            let up = if reloads { None } else { form(Aim::Up) };
-            let down = if reloads { None } else { form(Aim::Down) };
+            let (up, up_path) = if reloads { (None, None) } else { form(Aim::Up) };
+            let (down, down_path) = if reloads { (None, None) } else { form(Aim::Down) };
             let len = clip.clip.length().max(0.05);
             // An ordinary blow's: a power attack's own `Hit` key goes with its power
             // (`AttackClips` powers), and the fight's on-the-run band and next blow use
             // this one [design, #6101: after a ghoul's lunge (hit at 0.67 s) its blow on
             // the run was begun 232 units out, by the lunge's hit time, and missed].
-            if a.melee && a.power.is_none() {
+            if a.kind == Move::Attack && a.melee && a.power.is_none() {
                 times.hit.insert(id, hit_time(&clip).unwrap_or(DEFAULT_HIT).min(len));
             }
             // A creature's powers need the selected clip's timing too [design, #2535]:
@@ -1096,7 +1438,9 @@ fn start(
             if a.melee && a.kind == Move::Attack {
                 let keys = ClipKeys::parse(&clip.clip.text_keys);
                 let chain = keys.next_attack.and_then(|(t, v)| NextAttack::parse(&v).map(|n| ((t - clip.clip.start).clamp(0.0, len), n)));
-                times.swings.insert(id, SwingClip { hit: hit_time(&clip).unwrap_or(DEFAULT_HIT).min(len), chain, len });
+                let hit = hit_time(&clip).unwrap_or(DEFAULT_HIT).min(len);
+                new_pose.motion_release = chain.as_ref().map(|(t, _)| *t).filter(|t| *t > hit);
+                times.swings.insert(id, SwingClip { hit, chain, len });
                 if a.swing.is_some_and(|p| p.next.is_some()) {
                     clips.stats.chained += 1;
                 }
@@ -1119,8 +1463,23 @@ fn start(
             }
             *st.clips.entry(name).or_default() += 1;
             let repeat = repeat_of(&clip).filter(|_| !a.melee && !reloads);
-            let t = repeat.map_or(0.0, |(from, _)| from);
+            let body_shot = body_weapon.map(|w| (w, body_key(&clip.clip.text_keys, clip.clip.start, len)));
+            // Play the wind-up once before entering Fire..Loop. Count loop
+            // inactivity from the first launch, not the beginning of the clip.
+            let since = if resume.is_some() { 0.0 } else { body_shot.map_or(0.0, |(_, key)| -key) };
+            let t = replay.map_or_else(|| if body_shot.is_some() { resume.unwrap_or(0.0) } else { repeat.map_or(0.0, |(from, _)| from) }, |s| f32::from(s.age_ms) * 0.001);
+            if replay.is_some() && t >= len { continue; }
             let hit = if a.melee { hit_time(&clip).unwrap_or(DEFAULT_HIT).min(len) } else { 0.0 };
+            if crate::npc_combat::trace_creatures() && a.kind == Move::Attack && (creature_rig || rig.skeleton.to_ascii_lowercase().contains("creatures")) {
+                if let Some((w, key)) = body_shot {
+                    info!("body windup actor={id:08X} weapon={w} key={key:.5} start={t:.5} repeat={repeat:?}");
+                }
+                info!("creature playback actor={id:08X} path={path} melee={} hit={hit:.5}", a.melee);
+            }
+            if creature && a.melee && crate::npc_combat::trace_creatures() {
+                let root_y = clip.clip.root_travel(0.0, hit).y;
+                info!("runway clip actor={id:08X} path={path} hit={hit:.5} length={len:.5} root_y={root_y:.3}");
+            }
             // A shot that follows a shot still shown at full weight takes over without a
             // fade in, so the arms stay on the shots (module notes).
             let shot = a.kind == Move::Attack && !a.melee;
@@ -1131,11 +1490,36 @@ fn start(
             // Biters only: the creatures with an `h2h` movement set (dogs and coyotes; the
             // cazador's and mirelurk king's blows are stings and claws, which the rule
             // leaves whole, as every other creature's) [design].
-            let biter = creature && lo.is_some_and(|l| l.alert.is_some()) && !facts.stings;
+            let committed = creature && a.melee && a.kind == Move::Attack && (replay.is_some() || times.commits(id, &rig.skeleton));
+            new_pose.replayed_swing = replay.is_some();
+            let recoil = creature && a.kind == Move::Recoil;
+            let tagged_shot = body_shot.is_some();
+            new_pose.creature_swing = (committed || recoil || tagged_shot).then(|| nvf_coop::repl::CreatureSwing {
+                kind: if tagged_shot { nvf_coop::repl::CREATURE_RANGED } else if recoil { nvf_coop::repl::CREATURE_RECOIL } else { a.power.map_or(1, |p| 2 + p.index() as u8) },
+                variant: if tagged_shot { ranged_tag(&path) } else { variant_tag(&path) },
+                age_ms: 0,
+            });
+            let biter = !committed && creature && lo.is_some_and(|l| l.alert.is_some()) && !rig.skeleton.to_ascii_lowercase().contains("cazador") && !rig.skeleton.to_ascii_lowercase().contains("mirelurk");
             // A lunge's clip (a forward power attack) whose root travels carries its
             // actor (module notes); a biter bites on the move instead, its walk carrying
             // it [design: the walk wins for dogs and coyotes].
-            let clip = if !biter && a.melee && a.kind == Move::Attack && a.power == Some(Power::Forward) { clips.carried(&rig.skeleton, &path, &clip) } else { clip };
+            let advances = committed && clip.root_track.is_some() && hit_time(&clip).is_some_and(|t| {
+                let d = clip.clip.root_travel(0.0, t);
+                d.x.is_finite() && d.y.is_finite() && (d.x != 0.0 || d.y != 0.0)
+            });
+            let clip = if advances {
+                // Carry the selected normal or power clip. Keep the shared cache
+                // unmodified so a live switch back restores the original layers.
+                Arc::new(BoundClip {
+                    clip: clip.clip.clone(), tracks: clip.tracks.clone(), root: clip.root,
+                    root_track: clip.root_track, carried: clip.clip.root_ground(0.0),
+                    hold_xy: None, unbound: clip.unbound.clone(),
+                })
+            } else if !committed && !biter && a.melee && a.kind == Move::Attack && a.power == Some(Power::Forward) {
+                clips.carried(&rig.skeleton, &path, &clip)
+            } else {
+                clip
+            };
             if let Some(far) = clip.carried.map(|_| clip.travel(0.0, len).length()) {
                 clips.stats.carried += 1;
                 if clips.stats.logged.insert(format!("carries {}", path.to_ascii_lowercase())) {
@@ -1143,7 +1527,26 @@ fn start(
                 }
             }
             let on_the_move = if biter && a.melee { head_only(&clip, &rig.skel.names).map(Arc::new) } else { None };
-            new_pose.attack = Some(Attack { clip, up, down, t, len, repeat, since: 0.0, fade_in, reload: reloads, kind: a.kind, opening, melee: a.melee, hit, on_the_move, head_blow: None });
+            new_pose.natural_attack = if committed || (natural && creature && a.melee && a.kind == Move::Attack) {
+                natural_group(&clip.clip.name, &path).map(|group| fnv_game::anim_state::NaturalAttack {
+                    layers: [
+                        lo.and_then(|l| l.set.clips.get(&fnv_actor::locomotion::Move::Idle))
+                            .map(|c| crate::anim_state::strip_meshes(&c.path).into()),
+                        up_path, down_path,
+                    ],
+                    serial: clips.stats.started as u64,
+                    path: crate::anim_state::strip_meshes(&path).into(),
+                    group,
+                    time: t,
+                })
+            } else { None };
+            // The local player runs the clip clock at the weapon's swing rate.
+            // Position still comes exclusively from the player's network poses.
+            new_pose.remote_melee_rate = a.weapon
+                .filter(|_| a.melee && a.kind == Move::Attack && fighters.remote_player(id))
+                .and_then(|w| combat.as_deref()?.forms.weapons.get(&w))
+                .map(|w| w.attack_mult.max(0.01) * w.anim_mult.max(0.01));
+            new_pose.attack = Some(Attack { body_shot, committed, clip, up, down, t, len, repeat, since, fade_in, reload: reloads, kind: a.kind, opening, melee: a.melee, hit, on_the_move, head_blow: None });
             new_pose.lunge_stopped = false;
             new_pose.lunge_last = 0.0;
         }
@@ -1197,6 +1600,37 @@ pub fn body_attack_names(paths: &[String], folder: &str, prefix: &str) -> Vec<St
     out
 }
 
+// Directional aim layers can have a variant suffix after Up or Down.
+fn natural_aim_variant(path: &str, aim: Aim) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let Some((stem, suffix)) = file.split_once('_') else { return aim_variant(path, aim) };
+    let level = &path[..path.len() - file.len() + stem.len()];
+    let aimed = aim_variant(level, aim);
+    format!("{}_{suffix}", aimed.trim_end_matches(".kf"))
+}
+
+#[test]
+fn natural_aim_precedes_variant_suffix() {
+    assert_eq!(natural_aim_variant(r"my_mod\h2hattackleft_b.kf", Aim::Up), r"my_mod\h2hattackleftup_b.kf");
+    assert_eq!(natural_aim_variant("h2hattackright.kf", Aim::Down), "h2hattackrightdown.kf");
+}
+
+fn natural_normal(name: &str) -> bool {
+    let stem = name.trim_end_matches(".kf").split('_').next().unwrap_or("");
+    stem.starts_with("h2hattack") && !stem.contains("power") && !stem.contains("forward")
+        && !["up", "down", "is"].iter().any(|suffix| stem.ends_with(suffix))
+}
+
+#[test]
+fn natural_variants_exclude_aim_layers_and_power_groups() {
+    for name in ["h2hattack8_a.kf", "h2hattackright__midbite.kf", "h2hattackleft_low.kf"] {
+        assert!(natural_normal(name));
+    }
+    for name in ["h2hattack8down_a.kf", "h2hattackleftup_b.kf", "h2hattackforwardpower_size30.kf", "1hmattackleft.kf"] {
+        assert!(!natural_normal(name));
+    }
+}
+
 /// The turn attack `a` begins with among its actor's `n` clips that go in turn: the actor's
 /// own (`k`, kept), or the one its swing names ([`SwingPick::turn`]), which `k` then goes on
 /// from. Noted in `begun` ([`AttackTimes::begun`]).
@@ -1236,16 +1670,28 @@ impl AttackTravel {
     }
 }
 
+fn owns_motion(pose: &CombatPose) -> bool {
+    pose.attack.as_ref().is_some_and(|a| a.clip.carried.is_some() || (a.committed && pose.motion_release.is_none_or(|t| a.t < t)))
+}
+
 /// Each fighter's root travel of this frame ([`CombatPose::travel`], in its axes) turned
 /// to game space by its heading and scaled with it, for [`AttackTravel`]. The actor's
 /// root is in game space: x east, y north, z up (`locomotion::heading_of_rotation`).
-fn carry(mut travel: ResMut<AttackTravel>, fighters: Res<Fighters>, mut poses: Query<(&ActorRig, &mut CombatPose, &Transform)>) {
+fn carry(time: Res<Time>, mut travel: ResMut<AttackTravel>, fighters: Res<Fighters>, mut poses: Query<(&ActorRig, &mut CombatPose, &Transform)>) {
     for (rig, mut pose, tr) in &mut poses {
         let asked = std::mem::take(&mut pose.travel);
+        // The host already applied root travel and collision to the replicated feet.
+        if pose.replayed_swing { continue; }
         let k = tr.scale.x.max(1e-3);
         let room = fighters.lunge_room(rig.reference);
         let (was, last) = (pose.lunge_stopped, pose.lunge_last);
         let p = &mut *pose;
+        // A retreating target can open up more space after contact. The young
+        // deathclaw can touch the player about 0.2 seconds before the Hit key.
+        // Keep clipping each new delta, never bank the unused part of a step.
+        if p.attack.as_ref().is_some_and(|a| a.committed && a.t <= a.hit) {
+            p.lunge_stopped = false;
+        }
         let d = clamp_lunge(asked, room, k, &mut p.lunge_stopped, &mut p.lunge_last);
         if pose.lunge_stopped && !was {
             info!(
@@ -1255,7 +1701,8 @@ fn carry(mut travel: ResMut<AttackTravel>, fighters: Res<Fighters>, mut poses: Q
                 asked.y * k
             );
         }
-        let carrying = pose.attack.as_ref().is_some_and(|a| a.clip.carried.is_some());
+        // A zero move still owns horizontal velocity until the attack layer ends.
+        let carrying = owns_motion(&pose) || fighters.landing(rig.reference, time.elapsed_secs());
         if !carrying && d == Vec2::ZERO {
             continue;
         }
@@ -1268,6 +1715,7 @@ fn carry(mut travel: ResMut<AttackTravel>, fighters: Res<Fighters>, mut poses: Q
         m[1] += w[1];
     }
 }
+
 
 /// This frame's root travel `d` of a carried clip (the actor's axes, unscaled) as much as
 /// may carry the actor, its scale `k`: a lunge carries its actor no nearer its target
@@ -1359,6 +1807,12 @@ mod tests {
     /// in `AttackTimes::reloads`, to the timing an NPC's (or a Use Weapon shooter's) gun
     /// cycle runs on (`AttackTimes::gun_timing`). The keys are the test's own, laid out as
     /// the sentry bot's `2hlattackleft.kf` (`a:R` at 0.967 s, end 2.0 s) and a pistol clip.
+    #[test]
+    fn release_follows_the_active_clip_rate() {
+        assert!((super::throw_at(0.96667, 1.9, 0.95) - 0.483335).abs() < 0.0001);
+        assert_eq!(super::throw_at(1.0, 2.5, 2.5), 1.0);
+    }
+
     #[test]
     fn stored_attack_clips_time_an_npcs_semi_automatic_gun() {
         use super::{attack_keys, AttackTimes};
@@ -1495,12 +1949,36 @@ mod tests {
     }
 
     #[test]
+    fn planted_attack_owns_motion_through_recovery_only() {
+        let mut clip = nvf_assets::anim_play::Clip::from_controllers(Vec::new(), Vec::new(), Vec::new());
+        clip.stop = 1.0;
+        let clip = Arc::new(BoundClip::bind(Arc::new(clip), |_| None));
+        let attack = Attack { body_shot: None, committed: false, clip, up: None, down: None, t: 0.0, len: 1.0, repeat: None, since: 0.0, fade_in: true, reload: false, kind: Move::Attack, opening: false, melee: true, hit: 0.267, on_the_move: None, head_blow: None };
+        let mut player = BlendPlayer::new(Vec::new(), Arc::new(Vec::new()));
+        let mut pose = CombatPose { fighting: true, attack: Some(attack), ..Default::default() };
+        assert!(!owns_motion(&pose));
+        pose.attack.as_mut().unwrap().committed = true;
+        assert!(owns_motion(&pose));
+        pose.layers(&mut player, true, 0.75);
+        assert!(owns_motion(&pose));
+        assert_eq!(pose.travel, Vec2::ZERO);
+        pose.motion_release = Some(0.8);
+        assert!(owns_motion(&pose));
+        pose.attack.as_mut().unwrap().t = 0.8;
+        assert!(!owns_motion(&pose));
+        pose.motion_release = None;
+        assert!(owns_motion(&pose));
+        pose.layers(&mut player, true, 0.26);
+        assert!(!owns_motion(&pose));
+    }
+
+    #[test]
     fn a_shot_is_held_at_full_weight_between_shots() {
         // The 9mm SMG's `2haattackloop.kf` is 0.17 s long.
         let mut clip = nvf_assets::anim_play::Clip::from_controllers(Vec::new(), Vec::new(), Vec::new());
         clip.stop = 0.167;
         let clip = Arc::new(BoundClip::bind(Arc::new(clip), |_| None));
-        let shot = Attack { clip: clip.clone(), up: None, down: None, t: 0.0, len: 0.167, repeat: None, since: 0.0, fade_in: true, reload: false, kind: Move::Attack, opening: false, melee: false, hit: 0.0, on_the_move: None, head_blow: None };
+        let shot = Attack { body_shot: None, committed: false, clip: clip.clone(), up: None, down: None, t: 0.0, len: 0.167, repeat: None, since: 0.0, fade_in: true, reload: false, kind: Move::Attack, opening: false, melee: false, hit: 0.0, on_the_move: None, head_blow: None };
         let mut player = BlendPlayer::new(Vec::new(), Arc::new(Vec::new()));
         let mut pose = CombatPose { fighting: true, attack: Some(shot), ..Default::default() };
         let weight = |p: &BlendPlayer| p.layers[ATTACK_LAYER].as_ref().map_or(0.0, |l| l.weight);
@@ -1539,7 +2017,7 @@ mod tests {
         c.visibility.push(("##NifRound".into(), 0, fnv_nif::anim::BoolTrack { value: None, keys: vec![(3.0, false), (4.0, true)] }));
         let clip = Arc::new(BoundClip::bind(Arc::new(c), |_| None));
         for kind in [Move::Attack, Move::Reload, Move::ReloadRound, Move::BlockHit, Move::Recoil] {
-            let attack = Attack { clip: clip.clone(), up: None, down: None, t: 0.0, len: 1.0, repeat: None, since: 0.0, fade_in: true, reload: kind.reloads(), kind, opening: false, melee: false, hit: 0.0, on_the_move: None, head_blow: None };
+            let attack = Attack { body_shot: None, committed: false, clip: clip.clone(), up: None, down: None, t: 0.0, len: 1.0, repeat: None, since: 0.0, fade_in: true, reload: kind.reloads(), kind, opening: false, melee: false, hit: 0.0, on_the_move: None, head_blow: None };
             let mut pose = CombatPose { attack: Some(attack.clone()), ..Default::default() };
             let mut player = BlendPlayer::new(Vec::new(), Arc::new(Vec::new()));
             pose.layers(&mut player, true, 1.5);

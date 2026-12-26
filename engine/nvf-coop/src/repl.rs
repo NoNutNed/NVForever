@@ -1223,10 +1223,25 @@ impl Shadow {
 
 // ---- the compact actor stream ---------------------------------------------------------
 
+/// Reaction to a blocked attack, sharing its serial. Requires feature 91003.
+pub const CREATURE_RECOIL: u8 = 7;
+/// Non-looping body shot. The variant identifies a locally mounted KF by full path.
+pub const CREATURE_RANGED: u8 = 8;
+
+/// A bound natural melee clip. The tag identifies a local candidate, never a path from the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreatureSwing {
+    /// 1 for an ordinary attack, 2..=6 for standing, forward, back, left and right. 7 is recoil.
+    pub kind: u8,
+    pub variant: u32,
+    pub age_ms: u16,
+}
+
 /// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 46 for
 /// `crate::net::NpcState`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActorPose {
+    pub swing: Option<CreatureSwing>,
     pub reference: u32,
     /// Feet, game units (quantised to a quarter unit, ±2 million units).
     pub feet: [f32; 3],
@@ -1282,14 +1297,14 @@ impl ActorPose {
         let heading = f32::from(r.u16()?) / 65536.0 * std::f32::consts::TAU;
         // -128 is past straight down; `write` never sends it (#4948).
         let pitch = f32::from((r.u8()? as i8).max(-127)) / 127.0 * std::f32::consts::FRAC_PI_2;
-        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()?, blocks: r.u8()? })
+        Some(ActorPose { swing: None, reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()?, blocks: r.u8()? })
     }
 
     /// The same pose as the guest will draw it (quantised), to compare with the last sent.
     pub fn quantised(&self) -> ActorPose {
         let mut b = Vec::with_capacity(ACTOR_BYTES);
         self.write(&mut b);
-        ActorPose::read(&mut Reader(&b)).expect("own encoding")
+        ActorPose { swing: self.swing, ..ActorPose::read(&mut Reader(&b)).expect("own encoding") }
     }
 }
 
@@ -1839,7 +1854,7 @@ mod tests {
 
     #[test]
     fn a_pose_is_19_bytes_and_close_enough() {
-        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200, blocks: 0x83 };
+        let p = ActorPose { swing: None, reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200, blocks: 0x83 };
         let mut b = Vec::new();
         p.write(&mut b);
         assert_eq!(b.len(), ACTOR_BYTES);

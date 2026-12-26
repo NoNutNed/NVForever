@@ -227,10 +227,7 @@ pub struct MeleeInput<'a> {
     pub first: &'a str,
     /// Random rolls in 0..1 for the variant and a blank `a:` key.
     pub rolls: [f32; 2],
-    /// The weapon's power attack override (WEAP DNAM, `attackcustom3power`;
-    /// `fnv_combat::data::WeaponStats::power_attack_override`): the standing power
-    /// attack plays it instead of `attackpower` [hypothesis: which power attacks it
-    /// replaces is not documented; the directional ones keep their own clips].
+    /// Player WEAP DNAM override for the forward strike. Neutral keeps AttackPower.
     pub power_override: Option<&'a str>,
     /// Block is held: new swings do not start while blocking unless `instant_power` is
     /// also set [observed: player report in #3753; design: pending an original-game
@@ -371,7 +368,7 @@ impl Melee {
             let power = self.power.then(|| PowerDir::of(input.forward, input.right));
             let next = next.filter(|_| self.chained && power.is_none());
             let stem = match (power, input.power_override) {
-                (Some(PowerDir::Stand), Some(o)) => o.to_string(),
+                (Some(PowerDir::Forward), Some(o)) => o.to_string(),
                 (Some(d), _) => d.stem().to_string(),
                 (None, _) => swing_stem(&next.map_or_else(|| input.first.to_string(), |n| n.stem(input.rolls[1])), input.rolls[0]),
             };
@@ -599,16 +596,19 @@ mod tests {
     }
 
     #[test]
-    fn a_power_attack_override_replaces_the_standing_one() {
-        // The Machete Gladius's AttackCustom3Power: standing, the override plays; moving,
-        // the direction's own.
-        let mut m = Melee::default();
-        let s = started(&run_with(&mut m, 2.5, 0.0, Some("attackcustom3power"), |t| t < 1.0));
-        assert_eq!(s, [("attackcustom3power".to_string(), false)]);
-        let mut m = Melee::default();
-        let ev = run_with(&mut m, 2.5, 1.0, Some("attackcustom3power"), |t| t < 1.0);
-        assert!(ev.iter().any(|e| matches!(e, MeleeEvent::Started { stem, power: Some(PowerDir::Forward), .. } if stem == "attackforwardpower")));
-        assert!(ev.contains(&MeleeEvent::Strike { power: Some(PowerDir::Forward) }));
+    fn weapon_power_override_only_replaces_forward() {
+        for (axis, custom, want, direction) in [
+            (0.0, Some("attackcustom2power"), "attackpower", PowerDir::Stand),
+            (1.0, Some("attackcustom2power"), "attackcustom2power", PowerDir::Forward),
+            (1.0, Some("attackcustom3power"), "attackcustom3power", PowerDir::Forward),
+            (-1.0, Some("attackcustom2power"), "attackbackpower", PowerDir::Back),
+            (1.0, None, "attackforwardpower", PowerDir::Forward),
+            (0.0, None, "attackpower", PowerDir::Stand),
+        ] {
+            let ev = run_with(&mut Melee::default(), 2.5, axis, custom, |t| t < 1.0);
+            assert_eq!(started(&ev), [(want.to_owned(), false)]);
+            assert!(ev.contains(&MeleeEvent::Strike { power: Some(direction) }));
+        }
     }
 
     #[test]

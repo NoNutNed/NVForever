@@ -8,6 +8,7 @@ use std::collections::HashMap;
 /// What scripts asked of the actors' animations this session (second slice).
 #[derive(Debug, Default)]
 pub struct KnvseState {
+    pub natural_attacks: HashMap<FormId, crate::anim_state::NaturalAttack>,
     /// When the game first knew each actor's animations (game seconds).
     pub clock_start: HashMap<FormId, f64>,
     /// Menu seconds owned by the player's first-person device animations (pipboy.md §2).

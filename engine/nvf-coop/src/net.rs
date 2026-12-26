@@ -72,6 +72,8 @@ use crate::seam::{Admission, Admit, Transport};
 use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, VoiceFrame};
 
 pub use crate::repl::ActorPose;
+// A tagged packet adds one kind byte per pose and six more bytes per active swing.
+const SWING_PACKET: usize = (1200 - 15) / (ACTOR_BYTES + 7);
 use crate::repl::{ACTORS_PER_PACKET, ACTOR_BYTES};
 
 mod features;
@@ -568,6 +570,24 @@ pub mod attack {
     pub const POWER_BACK: u8 = 4;
     pub const POWER_LEFT: u8 = 5;
     pub const POWER_RIGHT: u8 = 6;
+    // Sent only to links negotiating PLAYER_POWERS. Direction stays
+    // meaningful on older links, including a host relaying guest state.
+    pub const LEGION_ASSAULT: u8 = 7;
+    pub const RANGER_TAKEDOWN: u8 = 8;
+    pub const KHAN_LEFT: u8 = 9;
+    pub const KHAN_RIGHT: u8 = 10;
+    pub const SCRIBE_COUNTER: u8 = 11;
+
+    pub fn direction(kind: u8) -> u8 {
+        match kind {
+            LEGION_ASSAULT => POWER_FORWARD,
+            RANGER_TAKEDOWN => POWER_BACK,
+            KHAN_LEFT => POWER_LEFT,
+            KHAN_RIGHT => POWER_RIGHT,
+            SCRIBE_COUNTER => POWER,
+            other => other,
+        }
+    }
 }
 
 /// One player's state, as its own game sees it.
@@ -1738,8 +1758,20 @@ impl Session {
         let Some(addr) = self.peers.iter().find(|p| p.id == to).and_then(|p| p.addr) else { return };
         self.world.actor_seq = self.world.actor_seq.wrapping_add(1);
         let ms = self.started.elapsed().as_millis() as u32;
-        for chunk in poses.chunks(ACTORS_PER_PACKET) {
-            self.sock_send(&Msg::Actors { seq: self.world.actor_seq, ms, poses: chunk.to_vec() }, addr);
+        let swings = poses.iter().any(|p| p.swing.is_some()) && self.supports(addr, features::CREATURE_SWINGS);
+        let recoil = swings && self.supports(addr, features::CREATURE_RECOIL);
+        let ranged = swings && self.supports(addr, features::CREATURE_RANGED);
+        for chunk in poses.chunks(if swings { SWING_PACKET } else { ACTORS_PER_PACKET }) {
+            let mut poses = chunk.to_vec();
+            if !swings {
+                for p in &mut poses { p.swing = None; }
+            } else if !recoil || !ranged {
+                for p in &mut poses {
+                    p.swing = p.swing.filter(|s| (recoil || s.kind != crate::repl::CREATURE_RECOIL)
+                        && (ranged || s.kind != crate::repl::CREATURE_RANGED));
+                }
+            }
+            self.sock_send(&Msg::Actors { seq: self.world.actor_seq, ms, poses }, addr);
         }
     }
 
@@ -2009,6 +2041,15 @@ impl Session {
         if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
             return;
         }
+        let fallback;
+        let msg = match msg {
+            Msg::State { id, seq, state } if state.attack_kind > attack::POWER_RIGHT && !self.supports(to, features::PLAYER_POWERS) => {
+                let state = PlayerState { attack_kind: attack::direction(state.attack_kind), ..*state };
+                fallback = Msg::State { id: *id, seq: *seq, state };
+                &fallback
+            }
+            _ => msg,
+        };
         if matches!(msg, Msg::Acts(_)) && !self.supports(to, features::ACTS) {
             return;
         }
@@ -3651,10 +3692,19 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.push(31);
             b.extend_from_slice(&seq.to_le_bytes());
             b.extend_from_slice(&ms.to_le_bytes());
-            let poses = &poses[..poses.len().min(ACTORS_PER_PACKET)];
-            b.push(poses.len() as u8);
-            for p in poses {
-                p.write(&mut b);
+            let tagged = poses.iter().any(|p| p.swing.is_some());
+            let limit = if tagged { SWING_PACKET } else { ACTORS_PER_PACKET };
+            let poses = &poses[..poses.len().min(limit)];
+            b.push(poses.len() as u8 | if tagged { 128 } else { 0 });
+            for p in poses { p.write(&mut b); }
+            if tagged {
+                for p in poses {
+                    b.push(p.swing.map_or(0, |a| a.kind));
+                    if let Some(a) = p.swing {
+                        b.extend_from_slice(&a.variant.to_le_bytes());
+                        b.extend_from_slice(&a.age_ms.to_le_bytes());
+                    }
+                }
             }
         }
         Msg::CodemodUnreliable { payload } => {
@@ -3898,12 +3948,23 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         }
         31 => {
             let (seq, ms) = (r.u32()?, r.u32()?);
-            let n = r.u8()? as usize;
-            if n > ACTORS_PER_PACKET {
+            let header = r.u8()?;
+            let tagged = header & 128 != 0;
+            let n = (header & 127) as usize;
+            if n > ACTORS_PER_PACKET || (tagged && (n == 0 || n > SWING_PACKET)) {
                 return None;
             }
             let mut pr = crate::repl::Reader(r.take(n * ACTOR_BYTES)?);
-            let poses = (0..n).map(|_| ActorPose::read(&mut pr)).collect::<Option<Vec<_>>>()?;
+            let mut poses = (0..n).map(|_| ActorPose::read(&mut pr)).collect::<Option<Vec<_>>>()?;
+            if tagged {
+                for p in &mut poses {
+                    let kind = r.u8()?;
+                    if kind > crate::repl::CREATURE_RANGED { return None; }
+                    if kind != 0 {
+                        p.swing = Some(crate::repl::CreatureSwing { kind, variant: r.u32()?, age_ms: r.u16()? });
+                    }
+                }
+            }
             Msg::Actors { seq, ms, poses }
         }
         32 => {
@@ -4198,8 +4259,24 @@ mod tests {
         SceneView { locks: 0x7F, mods: vec![(0x0101_013B, 0.25), (0x00AB_C101, 3.5)], worn: vec![(0x0100_F3A4, true), (0x0100_6E8F, false)], swaps: vec![(0x0101_38B2, "screen01:0".into(), "textures/slide03.dds".into())] }
     }
 
+    #[test]
+    fn creature_swings_fit_and_stay_with_their_pose() {
+        let mut poses: Vec<_> = (0..SWING_PACKET as u32).map(pose).collect();
+        for p in &mut poses {
+            p.swing = Some(crate::repl::CreatureSwing { kind: (p.reference % 8 + 1) as u8, variant: p.reference, age_ms: 212 });
+        }
+        let packet = Msg::Actors { seq: 22, ms: 55, poses };
+        let bytes = encode(&packet);
+        assert!(bytes.len() <= 1200);
+        assert_eq!(decode(&bytes), Some(packet));
+        assert!(decode(&bytes[..bytes.len()-1]).is_none());
+        let mut invalid = bytes;
+        invalid[15 + SWING_PACKET * ACTOR_BYTES] = 9;
+        assert!(decode(&invalid).is_none());
+    }
+
     fn pose(reference: u32) -> ActorPose {
-        ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3, blocks: npc_block::BLOCKING | 9 }.quantised()
+        ActorPose { swing: None, reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3, blocks: npc_block::BLOCKING | 9 }.quantised()
     }
 
     #[test]

@@ -95,8 +95,14 @@ pub struct Flight {
     once: bool,
 }
 
+// Dead Money's gas bomb needs its visible arc between the throw
+// and the replicated blast. Ordinary grenades and mines stay local.
+pub(crate) fn ghost_bomb(stats: &ProjectileStats) -> bool {
+    stats.edid.as_deref() == Some("NVDLC01GhostGasBombProjectile")
+}
+
 impl Flight {
-    /// The flight of `r` (None: not one to draw: a hitscan bullet, a lobbed one, or a
+    /// The flight of `r` (None: not one to draw: a hitscan bullet, an ordinary lobbed one, or a
     /// mine, which leave no flight worth a copy).
     pub fn new(id: u64, r: &Remote, stats: &ProjectileStats, gravity: f32, tuning: &CombatTuning) -> Option<Flight> {
         // No explosion: its blast is its own item, and a flight that cannot explode cannot
@@ -112,7 +118,7 @@ impl Flight {
         if p.motion == Motion::Flame {
             p.hitscan = false;
         }
-        let drawn = matches!(p.motion, Motion::Flame | Motion::Beam) || (p.motion == Motion::Missile && !p.hitscan);
+        let drawn = (p.motion == Motion::Lobber && ghost_bomb(stats)) || matches!(p.motion, Motion::Flame | Motion::Beam) || (p.motion == Motion::Missile && !p.hitscan);
         (drawn && !p.mine).then(|| Flight { id, proj: r.projectile, weapon: r.weapon, shooter: FormId(shooter_id as u32), dir: vec::normalize(r.dir), p, beam: None, left: stats.fade_duration, fade: stats.fade_duration, age: 0.0, once })
     }
 
@@ -339,6 +345,9 @@ mod tests {
         let tuning = CombatTuning::default();
         let hitscan = ProjectileStats { flags: vec!["Hitscan".to_string()], ..stats("Missile", 5000.0, 5000.0) };
         assert!(Flight::new(1, &shot(1), &hitscan, 0.0, &tuning).is_none(), "a bullet");
+        let mut gas = stats("Lobber", 600.0, 500.0);
+        gas.edid = Some("NVDLC01GhostGasBombProjectile".into());
+        assert!(Flight::new(1, &shot(1), &gas, 686.0, &tuning).is_some());
         assert!(Flight::new(1, &shot(1), &stats("Lobber", 600.0, 500.0), 0.0, &tuning).is_none(), "a lob");
         assert!(Flight::new(1, &shot(1), &stats("Missile", 600.0, 500.0), 0.0, &tuning).is_some(), "a plasma bolt");
     }

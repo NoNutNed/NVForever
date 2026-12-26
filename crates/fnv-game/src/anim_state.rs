@@ -159,6 +159,18 @@ impl MoveDir {
     }
 }
 
+/// Natural melee layer, independent of locomotion. A replay of the same file
+/// has a new serial even if it starts before the previous clip fades out.
+#[derive(Debug, Clone)]
+pub struct NaturalAttack {
+    /// Bound idle, up and down sequence paths.
+    pub layers: [Option<std::sync::Arc<str>>; 3],
+    pub serial: u64,
+    pub path: std::sync::Arc<str>,
+    pub group: &'static str,
+    pub time: f32,
+}
+
 /// One actor's body as the engine last told it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AnimState {
@@ -274,7 +286,22 @@ impl Game<'_> {
     /// action and `SetOnPlayGroupEventHandler` (`playgroup`) on entry into a new named
     /// locomotion group, after recording the snapshot so handlers querying `GetAnimAction`
     /// or `IsAnimPlaying` see the live state.
-    pub fn set_anim_state(&mut self, actor: FormId, mut s: AnimState) {
+    pub fn set_anim_state(&mut self, actor: FormId, s: AnimState) {
+        self.set_anim_state_with_attack(actor, s, None);
+    }
+
+    /// Publish both layers before running callbacks so the script sees this
+    /// frame's movement, action and attack sequence in a single snapshot.
+    pub fn set_anim_state_with_attack(&mut self, actor: FormId, mut s: AnimState, attack: Option<NaturalAttack>) -> Option<u16> {
+        let started = if let Some(attack) = attack {
+            let serial = attack.serial;
+            let group = attack.group;
+            let old = self.knvse.natural_attacks.insert(actor, attack);
+            old.is_none_or(|a| a.serial != serial).then_some(group)
+        } else {
+            self.knvse.natural_attacks.remove(&actor);
+            None
+        };
         let prev = self.senses.anim.get(&actor);
         let prev_action = prev.and_then(|p| p.action);
         let prev_group = prev.and_then(|p| p.group);
@@ -320,10 +347,16 @@ impl Game<'_> {
                 self.fire_play_group(actor, code);
             }
         }
+        let started = started.and_then(|name| self.anim_group_code(name));
+        if let Some(code) = started {
+            self.fire_play_group(actor, code);
+        }
+        started
     }
 
     /// The actor left the engine's view: forget its body's state.
     pub fn forget_anim_state(&mut self, actor: FormId) {
+        self.knvse.natural_attacks.remove(&actor);
         self.senses.anim.remove(&actor);
         self.showoff.unholster_pending.remove(&actor);
     }

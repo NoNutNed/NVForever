@@ -4412,6 +4412,7 @@ struct Frame {
     /// An automatic melee weapon's swing is held (`nvf_play::combat::WeaponAnim::
     /// attack_held`): its attack clip goes round its repeated part until let go.
     attack_held: bool,
+    step_attack: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -5148,7 +5149,8 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     // A melee attack clip whose root travels, and where it was (its travel carries the
     // player, actors.md §8.13; shots and reloads do not carry [design]).
     let carried = if matches!(f.prefix, "h2h" | "1hm" | "2hm") { a.layers.iter().rev().find(|l| l.tag == TAG_ATTACK && !l.finished()).map(|l| (l.clip.clone(), l.time)) } else { None };
-    let carried = carried.filter(|(c, _)| c.root_reach() > nvf_assets::anim_play::CARRY_MIN);
+    // Every power swing owns its travel, including neutral clips with no root translation.
+    let carried = carried.filter(|(c, _)| f.step_attack || c.root_reach() > nvf_assets::anim_play::CARRY_MIN);
     a.advance(f.dt, rate);
     // Marking in VATS mode the aim's cross-overs run on the real clock (`Frame::aim_dt`).
     let aim_extra = (f.aim_dt - f.dt).max(0.0);
@@ -6402,6 +6404,7 @@ fn drive_body(
     player.body_view = None;
     // Set again below while the body's attack clip carries the player.
     let was_carrying = std::mem::replace(&mut lunge.carrying, false);
+    lunge.step_attack = false;
     // Set again below when the sights come up; not on the frames that leave early.
     if let Some(t) = true_sights.as_deref_mut() {
         t.0 = false;
@@ -6473,7 +6476,13 @@ fn drive_body(
     };
     // The movement clips: the keys', or with movement inertia the way the body glides
     // once the keys are let go or brakes against them (`nvf_play::inertia`).
-    let (forward, right, fast) = if d.auto_walk > 0.0 {
+    // Keep the walk layer from fighting planted feet when input reverses.
+    let step_attack = grounded && !swimming && d.auto_walk <= 0.0
+        && !vats.as_deref().is_some_and(|v| v.active())
+        && combat.as_deref().is_some_and(|c| c.player_power_attack());
+    let (forward, right, fast) = if step_attack {
+        (0.0, 0.0, false)
+    } else if d.auto_walk > 0.0 {
         (1.0, 0.0, true)
     } else {
         let (f, r, walk) = inertia.as_deref().map_or((intent.forward, intent.right, intent.walk), |i| i.clip_intent(intent.forward, intent.right, intent.walk, player.heading));
@@ -6878,6 +6887,7 @@ fn drive_body(
         wind_now,
         throw_held: anim.throw_held,
         attack_held: anim.attack_held,
+        step_attack,
     };
     // The body stands on the drawn ground under the feet (`nvf_play::phys::drawn_sink`);
     // its eye counts from the feet as before: without the sink, and without the share of
@@ -7005,6 +7015,8 @@ fn drive_body(
             info!("player: the body's attack clip carries the player");
         }
         lunge.carrying = true;
+        // Only the live third-person attack layer can take over walking, even in first person.
+        lunge.step_attack = frame.step_attack;
     }
     let (held, pitch, mut at) = idles.held.map_or((player.heading, player.pitch, [feet[0], feet[1], feet[2] - ground_lift]), |h| (h.heading, player.pitch - h.pitch, h.feet));
     if let Some(h) = idles.held {

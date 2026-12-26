@@ -102,6 +102,29 @@ fn root_motion_moves_the_player_on_the_ground() {
     assert!((after[1] - start[1]).abs() < 1.0);
 }
 
+#[test]
+fn step_attack_replaces_walk_through_stationary_frames_and_releases() {
+    let mut app = walk_scene(None);
+    walk(&mut app, 5);
+    app.world_mut().resource_mut::<MoveIntent>().right = 1.0;
+    let start = walk(&mut app, 10);
+    app.world_mut().resource_mut::<Lunge>().step_attack = true;
+    for _ in 0..15 {
+        app.world_mut().resource_mut::<Lunge>().owed = [-2.0, 0.0];
+        walk(&mut app, 1);
+    }
+    let end = walk(&mut app, 1);
+    assert!((end[0] - start[0] + 30.0).abs() < 1.0, "{start:?} -> {end:?}");
+    app.world_mut().resource_mut::<Player>().heading = 1.25;
+    app.world_mut().resource_mut::<MoveIntent>().right = -1.0;
+    let still = walk(&mut app, 15);
+    assert_eq!(app.world().resource::<Player>().heading, 1.25);
+    assert!((still[0] - end[0]).hypot(still[1] - end[1]) < 1.0);
+    app.world_mut().resource_mut::<Lunge>().step_attack = false;
+    let resumed = walk(&mut app, 20);
+    assert!((resumed[0] - still[0]).hypot(resumed[1] - still[1]) > 1.0);
+}
+
 fn npc_feet(app: &App) -> [f32; 3] {
     app.world().resource::<PhysState>().npcs[&NPC].ch.feet
 }

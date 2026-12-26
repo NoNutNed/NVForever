@@ -445,6 +445,57 @@ fn take_up(commands: &mut Commands, e: Entity, rig: &ActorRig, player: &mut Blen
 
 type Armed<'w> = (Entity, &'w ActorRig, &'w mut BodyArms, &'w mut BlendPlayer, Option<&'w WeaponHold>, Option<&'w CreatureStance>);
 
+// Only override the original melee-only style for its own mixed weapon.
+// Vanilla Centaurs opened with spit at 1003 and stowed it near 408.
+#[derive(Clone, Copy)]
+pub(crate) enum Mixed {
+    Sonic,
+    Spit,
+}
+
+impl Mixed {
+    fn draw(self, d: f32, drawn: bool) -> bool {
+        match self {
+            Self::Sonic => use_sonic(d, drawn),
+            Self::Spit => d >= if drawn { 420.0 } else { 500.0 },
+        }
+    }
+}
+
+pub(crate) fn mixed_weapon(g: &fnv_game::Game, actor: FormId) -> Option<(FormId, Mixed)> {
+    let style = Some(g.combat_style_id(actor)?);
+    if style == g.data.by_edid("CSNVLakelurk") || style == g.data.by_edid("CSNVLakelurkAlpha") {
+        Some((g.data.by_edid("LakelurkSonic2HL")?, Mixed::Sonic))
+    } else if style == g.data.by_edid("CSCentaur") {
+        Some((g.data.by_edid("CentaurSpitMissile")?, Mixed::Spit))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn centaur_spit_switches_at_range() {
+    assert!(Mixed::Spit.draw(1003.0, false));
+    assert!(!Mixed::Spit.draw(408.0, true));
+    assert_ne!(Mixed::Spit.draw(460.0, false), Mixed::Spit.draw(460.0, true));
+}
+
+// Approximate the observed transition (melee at 640, sonic at 743+).
+// Keep the current stance around the boundary to avoid repeated draws.
+fn use_sonic(distance: f32, drawn: bool) -> bool {
+    distance >= if drawn { 660.0 } else { 710.0 }
+}
+
+#[test]
+fn sonic_switch_has_a_dead_band() {
+    for drawn in [false, true] {
+        assert!(!use_sonic(640.0, drawn));
+        assert!(use_sonic(743.0, drawn));
+    }
+    assert!(use_sonic(685.0, true));
+    assert!(!use_sonic(685.0, false));
+}
+
 /// Switch arms in a fight by the target's distance (module notes).
 #[allow(clippy::too_many_arguments)]
 fn switch(
@@ -455,11 +506,22 @@ fn switch(
     mut sim: ResMut<SimState>,
     combat: Option<Res<Combat>>,
     mut stats: ResMut<BodyStats>,
+    times: Res<crate::attack_anims::AttackTimes>,
     mut armed: Query<Armed, Without<Dying>>,
 ) {
     let now = time.elapsed_secs();
     for (e, rig, mut body, mut player, hold, own) in &mut armed {
         let id = rig.reference;
+        // Remote actors have no local fight distance. Use the host's actual
+        // arm, including an explicit natural stance, only if the rig has it.
+        if let Some(remote) = fighters.remote_arm(id) {
+            if let Some(i) = body.arms.iter().position(|a| a.weapon == remote) {
+                if body.current != Some(i) {
+                    take_up(&mut commands, e, rig, &mut player, &mut body, Some(i), true);
+                }
+            }
+            continue;
+        }
         let Some(d) = fighters.distance(id) else { continue };
         // A gun that has spent its magazine hands the turn on at once (module notes).
         let spent = fighters.take_spent(id);
@@ -473,11 +535,13 @@ fn switch(
         let guns: Vec<Option<FormId>> = body.arms.iter().map(|a| a.weapon.filter(|_| !a.rule.melee)).collect();
         let mut loaded = vec![true; guns.len()];
         let limbs: Vec<Option<u16>> = body.arms.iter().map(|a| a.limb).collect();
-        let (usable, ignores_self, restrictions, held_fast, out_of_reach, range_mult): (Vec<bool>, bool, u32, bool, bool, f32) = match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        let (usable, ignores_self, restrictions, held_fast, out_of_reach, range_mult, prefer_own, mixed): (Vec<bool>, bool, u32, bool, bool, f32, bool, Option<(FormId, Mixed)>) = match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
             Some(rt) => with_world(rt, &mut sim, |rt| {
                 let usable = limbs.iter().map(|l| l.is_none_or(|code| !rt.game.is_crippled(FormId(id), code))).collect();
                 let style = rt.game.combat_style(FormId(id));
                 let held_fast = rt.game.prevent_weapon_switch(FormId(id));
+                let prefer_own = times.creature_melee && (style.as_ref().is_some_and(|s| s.weapon_restrictions == 1)
+                    || rt.game.combat_style_id(FormId(id)).is_some_and(|s| Some(s) == rt.game.data.by_edid("CSNVFireGecko")));
                 // A Melee Only creature's gun without rounds is none (module notes).
                 if style.as_ref().is_some_and(|s| s.weapon_restrictions == 1) {
                     if let (Some(c), Some(inv)) = (combat.as_deref(), rt.game.world.peek(FormId(id)).and_then(|s| s.inventory.as_ref())) {
@@ -485,9 +549,9 @@ fn switch(
                     }
                 }
                 let out_of_reach = rt.game.awareness.tactics.out_of_reach.contains_key(&FormId(id));
-                (usable, style.as_ref().is_some_and(|s| s.ignore_damaging_self), style.as_ref().map_or(0, |s| s.weapon_restrictions), held_fast, out_of_reach, style.as_ref().map_or(1.0, |s| s.range_mult.1))
+                (usable, style.as_ref().is_some_and(|s| s.ignore_damaging_self), style.as_ref().map_or(0, |s| s.weapon_restrictions), held_fast, out_of_reach, style.as_ref().map_or(1.0, |s| s.range_mult.1), prefer_own, if prefer_own { mixed_weapon(&rt.game, FormId(id)) } else { None })
             }),
-            None => (vec![true; limbs.len()], false, 0, false, false, 1.0),
+            None => (vec![true; limbs.len()], false, 0, false, false, 1.0, false, None),
         };
         // SetPreventWeaponSwitch: the arm it has drawn stays, a spent gun reloads instead
         // of handing on its turn (`Game::prevent_weapon_switch`, #7379); a creature with
@@ -525,19 +589,25 @@ fn switch(
                 a.rule.strike = own_strike;
             }
         }
+        // Closing distance alone must not cancel a shot already in
+        // progress. A crippled arm can still be replaced immediately.
+        if fighters.winding_up(id) && body.current.is_some_and(|i| body.arms[i].rule.usable) {
+            continue;
+        }
         let mut rules: Vec<Arm> = body.arms.iter().map(|a| a.rule).collect();
         if rules.iter().zip(&body.arms).any(|(r, a)| r.usable && a.weapon.is_none()) {
             for (r, loaded) in rules.iter_mut().zip(&loaded) {
                 r.usable &= loaded;
             }
         }
-        if restrictions == 2 {
+        let ranged_only = restrictions == 2;
+        if ranged_only {
             body_weapon::restrict_ranged(&mut rules);
         }
         let own_attack = body.arms.iter().zip(&rules).any(|(a, r)| a.weapon.is_none() && r.usable);
         // Its own attack first: a Melee Only style, or guns that are all short flames (the
         // fire gecko's) without a Ranged Only one.
-        let melee_first = own_attack && (restrictions == 1 || (restrictions != 2 && short_flames));
+        let melee_first = !prefer_own && own_attack && (restrictions == 1 || (restrictions != 2 && short_flames));
         let gun = body.arms.iter().zip(&rules).find(|(_, r)| r.usable && !r.melee).and_then(|(a, _)| a.weapon);
         fighters.set_melee_first(id, gun.filter(|_| melee_first));
         if melee_first {
@@ -548,7 +618,14 @@ fn switch(
         // One that goes for its own attack first closes in (`npc_combat::fire_closing_in`).
         fighters.set_own_attack(id, own_attack);
         let turn = if spent { body_weapon::next_turn(&rules, d, body.current) } else { None };
-        let to = turn.or_else(|| body_weapon::choose(&rules, d, body.current));
+        // The ordinary Fire Gecko holstered its flame before closing.
+        // Its ranged sibling retains the ranged-only rule.
+        let natural = (prefer_own && !ranged_only).then(|| body.arms.iter().position(|a| a.weapon.is_none() && a.rule.usable)).flatten();
+        let ranged = mixed.filter(|_| natural.is_some()).and_then(|(w, kind)| {
+            let i = body.arms.iter().position(|a| a.weapon == Some(w) && a.rule.usable)?;
+            kind.draw(d, body.current == Some(i)).then_some(i)
+        });
+        let to = ranged.or(natural).or(turn).or_else(|| body_weapon::choose(&rules, d, body.current));
         if to == body.current {
             body.since.get_or_insert(now);
             continue;

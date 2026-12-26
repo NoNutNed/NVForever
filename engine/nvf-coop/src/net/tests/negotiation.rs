@@ -99,7 +99,7 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     let ids = [&new, &old, &other].map(|g| g.id().unwrap());
     let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { from, acts } = e { Some((from, acts)) } else { None }).collect::<Vec<_>>();
     let power = Act { who: Who::Npc(9), count: 4, what: What::Attack(Attack { kind: attack::POWER_FORWARD, ..Attack::default() }) };
-    let pose = ActorPose { reference: 9, feet: [0.0; 3], heading: 0.0, pitch: 0.0, flags: 0, attacks: 4, blocks: 0 };
+    let pose = ActorPose { swing: None, reference: 9, feet: [0.0; 3], heading: 0.0, pitch: 0.0, flags: 0, attacks: 4, blocks: 0 };
     for id in ids {
         host.send_npc_acts(id, &[power]);
         host.send_actors(id, &[pose]);

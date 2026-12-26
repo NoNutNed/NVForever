@@ -462,6 +462,7 @@ type Armed<'w> = (Entity, &'w ActorRig, Option<&'w mut BlendPlayer>, Has<Corpse>
 /// weapon's stance (module notes).
 #[allow(clippy::too_many_arguments)]
 fn arm_creatures(
+    fighters: Option<Res<crate::npc_combat::Fighters>>,
     mut commands: Commands,
     world: Option<Res<ActorWorld>>,
     sim: Option<Res<SimState>>,
@@ -490,8 +491,15 @@ fn arm_creatures(
             continue;
         }
         let Some(p) = player.as_deref_mut() else { continue };
-        let Some(items) = sim.world.equipment(FormId(rig.reference)) else { continue };
-        let weapon = items.iter().copied().find(|i| world.actors.weapons.get(i).is_some_and(fnv_actor::weapon::drawable));
+        // A guest may still have the pre-throw inventory when the host has
+        // already drawn the next weapon. Only use known drawable equipment.
+        let remote = fighters.as_deref().and_then(|f| f.remote_arm(rig.reference).unwrap_or_else(|| f.finishing_throw(rig.reference)))
+            .filter(|_| rig.skeleton.to_ascii_lowercase().contains("ghosts"))
+            .filter(|i| world.actors.weapons.get(i).is_some_and(fnv_actor::weapon::drawable));
+        let weapon = if remote.is_some() { remote } else {
+            let Some(items) = sim.world.equipment(FormId(rig.reference)) else { continue };
+            items.iter().copied().find(|i| world.actors.weapons.get(i).is_some_and(fnv_actor::weapon::drawable))
+        };
         let mods = weapon.map_or(0, |w| sim.world.peek(FormId(rig.reference)).and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.mods_in_use(w)));
         let before = arms.and_then(|a| a.weapon);
         if !force_weapon && arms.is_some_and(|a| a.weapon == weapon && a.weapon_mods == mods) {

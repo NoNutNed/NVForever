@@ -244,6 +244,11 @@ pub struct WeaponAnim {
     /// `attackforwardpower`; `fnv_combat::melee`), for the body's clip choice; `None`:
     /// the weapon's attack animation.
     pub swing: Option<String>,
+    /// Direction chosen for this attack before resolving its clip. A weapon
+    /// override or perk can use a stem with no direction in its name.
+    pub swing_power: Option<fnv_combat::melee::PowerDir>,
+    /// The perk move selected by combat, independent of weapon overrides.
+    pub perk_swing: Option<&'static str>,
     /// Set by the body: the attack stem whose clip [`Self::timing`] was read from.
     pub timed: Option<String>,
     /// Set by combat: an automatic melee weapon's swing is held (`fnv_combat::melee::
@@ -643,6 +648,10 @@ const LAUNCHED_MAX: usize = 64;
 /// sending is kept, [`launch_worth`]).
 fn note_launch(launched: &mut Vec<Launch>, first: Option<&Projectile>, projectile: FormId, weapon: FormId, shooter: FormId, at: V3) {
     let Some(p) = first.filter(|p| launch_worth(p)) else { return };
+    push_launch(launched, p, projectile, weapon, shooter, at);
+}
+
+fn push_launch(launched: &mut Vec<Launch>, p: &Projectile, projectile: FormId, weapon: FormId, shooter: FormId, at: V3) {
     if launched.len() >= LAUNCHED_MAX {
         launched.remove(0);
     }
@@ -2787,6 +2796,12 @@ impl Combat {
         self.melee && aiming && ready
     }
 
+    /// Use the swing that combat actually started, including neutral (Stand),
+    /// forward lunges and perk-selected power clips. Ignore subsequent movement keys.
+    pub fn player_power_attack(&self) -> bool {
+        self.melee && self.swings.swing.as_ref().is_some_and(|s| s.power.is_some())
+    }
+
     /// The player's melee swing is playing (VATS mode waits for it, vats-mode.md §16.2).
     pub fn player_swinging(&self) -> bool {
         self.melee && self.swings.swing.is_some()
@@ -3388,6 +3403,8 @@ fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut p
         c.flinch_end = Some(c.flinch_until);
         let broke = c.swings.swing.is_some();
         c.swings.reset();
+        anim.perk_swing = None;
+        anim.swing_power = None;
         anim.swing = None;
         let why = if h.crippled {
             "crippled now"
@@ -4072,6 +4089,8 @@ fn sync_equipment(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, kee
     c.ammo = None;
     c.melee = false;
     c.swings.reset();
+    anim.perk_swing = None;
+    anim.swing_power = None;
     anim.swing = None;
     let Some(id) = weapon else {
         anim.attack = None;
@@ -5048,6 +5067,8 @@ pub(crate) fn fire(
             cycle.phase = Phase::Ready;
         }
         c.swings.reset();
+        anim.perk_swing = None;
+        anim.swing_power = None;
         anim.swing = None;
         c.flinch_until = 0.0;
     }
@@ -7089,6 +7110,8 @@ fn melee(
     };
     if !anim.ready {
         c.swings.reset();
+        anim.perk_swing = None;
+        anim.swing_power = None;
         anim.swing = None;
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
         return;
@@ -7121,7 +7144,7 @@ fn melee(
     // Both legs crippled: no directional power attacks outside VATS mode (crippled-limbs.md
     // §4): the swing takes the standing one.
     let (forward, right) = if limbs.both_legs() { (0.0, 0.0) } else { (intent.forward, intent.right) };
-    // The weapon's power attack override plays for the standing power attack.
+    // The player uses the weapon's custom power animation on forward attacks.
     // Holding Block suppresses starting a melee/unarmed swing unless Power Attack From a
     // Block is enabled (`instant_power`, docs/design/tweaks.md; #3753).
     let blocking = control.aiming && !vats_tap;
@@ -7189,6 +7212,8 @@ fn melee(
                     with_world(rt, &mut sim, |rt| rt.game.attack_line(FormId::PLAYER_REF, None, power.is_some(), false));
                 }
                 info!("combat: {} swing {stem}{}", w.edid.as_deref().unwrap_or("?"), if chained { " (chained)" } else { "" });
+                anim.perk_swing = c.special_swing.as_ref().map(|m| m.stem);
+                anim.swing_power = power;
                 anim.swing = Some(stem);
                 anim.attacks += 1;
             }
@@ -7834,7 +7859,12 @@ fn actor_attacks(
             ps.iter_mut().for_each(|p| p.speed_up(LIVE_DROP_SPEED));
         }
         let probe_created = ps.len();
-        note_launch(&mut c.launched, ps.first(), proj, s.weapon, s.shooter, seen_from);
+        // Only replicate the flight. Damage and detonation stay on the host.
+        if let Some(p) = ps.first().filter(|p| p.motion == Motion::Lobber && !p.mine && projectile.is_some_and(crate::remote_shot::ghost_bomb)) {
+            push_launch(&mut c.launched, p, proj, s.weapon, s.shooter, seen_from);
+        } else {
+            note_launch(&mut c.launched, ps.first(), proj, s.weapon, s.shooter, seen_from);
+        }
         let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
         let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
         for p in ps {
@@ -12432,6 +12462,27 @@ mod tests {
             assert_eq!(total_hits, 1, "post-block swing must land on target");
             assert!(total_sounds >= 1, "post-block hit must play impact sound");
             assert_eq!(attack_lines(&app), 1, "post-block swing must trigger attack line");
+        }
+
+        #[test]
+        fn step_attack_locks_all_five_power_directions_until_recovery() {
+            for (forward, right) in [
+                (-1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0),
+            ] {
+                let mut app = make_app(true, false);
+                app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+                step(&mut app, 0.05);
+                *app.world_mut().resource_mut::<MoveIntent>() = MoveIntent { forward, right, ..MoveIntent::default() };
+                app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+                step(&mut app, 0.05);
+                assert!(app.world().resource::<Combat>().player_power_attack());
+                *app.world_mut().resource_mut::<MoveIntent>() = MoveIntent { forward: -1.0, right: 1.0, ..MoveIntent::default() };
+                app.world_mut().resource_mut::<ButtonInput<MouseButton>>().release(MouseButton::Left);
+                step(&mut app, 0.01);
+                assert!(app.world().resource::<Combat>().player_power_attack());
+                for _ in 0..60 { step(&mut app, 0.1); }
+                assert!(!app.world().resource::<Combat>().player_power_attack());
+            }
         }
 
         #[test]

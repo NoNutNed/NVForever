@@ -622,6 +622,7 @@ struct PhysMover<'a> {
     /// Creatures in Combat (`fighting` has people only, `Core::aims`): physics walks them
     /// to the end of their walks too, and the walker's last stretch given before the fight
     /// no longer holds them ([`Skip`], #3341).
+    drawing_walk: &'a HashMap<u32, f32>,
     creatures_fighting: &'a HashSet<u32>,
     /// Creatures on their way to a spot of their sandbox they only wander to
     /// (`fnv_ai::sandbox::Sandbox::walks_to_wander`): not taken where the body they are
@@ -929,7 +930,7 @@ impl Mover for PhysMover<'_> {
                         let (along, slow) = arc_step(walker.heading, h);
                         (if round.is_some() { h } else { along }, slow)
                     };
-                    let speed = walker.moving_speed().min(remaining / dt.max(1e-3)) * slow;
+                    let speed = walker.moving_speed().min(self.drawing_walk.get(&id).copied().unwrap_or(f32::INFINITY)).min(remaining / dt.max(1e-3)) * slow;
                     let want = [along[0] * speed, along[1] * speed];
                     // Over a ledge link, or jumping what it walks into.
                     let hop = f.hop().is_some();
@@ -1459,8 +1460,15 @@ impl Resident {
                 // walking turn rate: the original's trooper turned slower from the moment it
                 // stepped off (275 down to about 90°/s) [observed 2026-11-06, capture
                 // o25_turn, docs/spec-notes/actors.md §8.9].
-                let rate = if agent.activity == Activity::Travelling { fnv_nav::follow::WALK_TURN_RATE } else { fnv_ai::alert::combat_turn_rate(heading_delta(from, want)) };
-                let hold = lock.is_some() && (held || heading_delta(from, want).abs() <= LOCK_HOLD);
+                // A creature retains its own turn limit even after it acquires a target.
+                let rate = if self.creature && lock.is_some() {
+                    w.turn_rate
+                } else if agent.activity == Activity::Travelling {
+                    fnv_nav::follow::WALK_TURN_RATE
+                } else {
+                    fnv_ai::alert::combat_turn_rate(heading_delta(from, want))
+                };
+                let hold = !self.creature && lock.is_some() && (held || heading_delta(from, want).abs() <= LOCK_HOLD);
                 let h = if hold { want } else { turn_towards(from, want, rate * dt) };
                 if hold {
                     self.lock_held = lock_target;
@@ -1714,6 +1722,9 @@ struct Core {
     /// ghoul's roar, the gecko's hiss) this frame: they stand until it ends, as a
     /// staggering actor does (#2686: an alerted ghoul slid across the floor roaring).
     drawing: HashSet<u32>,
+    drawing_walk: HashMap<u32, f32>,
+    // Script yaw for a restrained strike, independent of the AI's path.
+    power_headings: HashMap<u32, f32>,
     /// Of those, the ones whose idle carries the body away from the reference
     /// (`idles::IdleHolds::carried_off`): they are drawn facing as they did when it began.
     carried_off: HashSet<u32>,
@@ -2246,6 +2257,10 @@ impl Residents {
         self.core.ai.agents.contains_key(&FormId(reference))
     }
 
+    pub(crate) fn walking_draw(&self, id: u32) -> bool {
+        self.core.drawing_walk.contains_key(&id)
+    }
+
     /// Resolve the named actors and, without `--play` (`shared` false), build the game
     /// state the package choice runs in.
     pub fn build(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool) -> Result<Residents, String> {
@@ -2312,6 +2327,8 @@ impl Residents {
             posed: HashSet::new(),
             scripted: HashMap::new(),
             drawing: HashSet::new(),
+            drawing_walk: HashMap::new(),
+            power_headings: HashMap::new(),
             carried_off: HashSet::new(),
             breaking: HashSet::new(),
             travel: HashMap::new(),
@@ -3841,7 +3858,9 @@ impl Core {
             t[1] += p[1];
         }
         for (id, by) in travel {
-            let carried = self.ai.agents.get(&FormId(id)).filter(|_| !game.extra.get(&FormId(id)).is_some_and(|e| e.dead || e.restrained || e.out_cold())).is_some_and(|a| {
+            // Restraint stops AI walking. Only the active attack may carry it.
+            let power = self.power_headings.contains_key(&id) && !self.mod_carried.contains(&id);
+            let carried = self.ai.agents.get(&FormId(id)).filter(|_| !game.extra.get(&FormId(id)).is_some_and(|e| e.dead || (e.restrained && !power) || e.out_cold())).is_some_and(|a| {
                 in_loaded_space(&a.walker, phys) && phys.ready_at(a.walker.feet) && ensure_body(phys, &mut self.unstuck, &mut self.skip_refusals, id, a.walker.feet)
             });
             let Some(b) = phys.npcs.get_mut(&id).filter(|_| carried && dt > 0.0) else {
@@ -3965,6 +3984,14 @@ impl Core {
     #[allow(clippy::too_many_arguments)]
     fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, streamer: &Streamer, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: u32, picture: (&Time<Virtual>, nvf_play::pause::MenuPause, nvf_play::dialogue_look::LookSettings)) {
         crate::profile::ai_count(crate::profile::AiCount::Think, 1);
+        self.power_headings.clear();
+        for r in &self.list {
+            if r.creature && game.restrained_natural_power(r.actor) {
+                if let Some(st) = game.world.peek(r.actor) {
+                    self.power_headings.insert(r.actor.0, st.rot[2]);
+                }
+            }
+        }
         // Who a walker pushed since the last frame, and (below) who may be pushed in
         // the next: nobody while the game is held.
         let pushed = blocks.as_deref_mut().map(|b| {
@@ -4079,7 +4106,7 @@ impl Core {
         let searching: HashSet<u32> = self.ai.agents.iter().filter(|(_, a)| a.search.is_some()).map(|(f, _)| f.0).collect();
         let creatures_fighting: HashSet<u32> = self.list.iter().filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
         let wandering: HashSet<u32> = self.list.iter().filter(|r| r.creature && self.ai.agents.get(&r.actor).and_then(|a| a.sandbox.as_ref()).is_some_and(|s| s.walks_to_wander())).map(|r| r.actor.0).collect();
-        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, leaps: &mut self.leaps, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting, wandering: &wandering };
+        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, leaps: &mut self.leaps, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting, wandering: &wandering, drawing_walk: &self.drawing_walk };
         {
             // Every high-process actor's update and the low-process ones due (package,
             // goal and walk; path searches are `nav::find_path` inside).
@@ -4161,7 +4188,9 @@ impl Core {
         // character would go on at the velocity of its last step, the body drawn gliding
         // along with it and its block pushing the player (playtest list 7 item 14).
         if let Some(p) = phys {
-            let held = |id: FormId| game.extra.get(&id).is_some_and(|e| e.dead || e.restrained || e.out_cold());
+            let held = |id: FormId| game.extra.get(&id).is_some_and(|e| {
+                e.dead || e.out_cold() || (e.restrained && !(self.power_headings.contains_key(&id.0) && self.carried.contains_key(&id.0)))
+            });
             for (&id, b) in p.npcs.iter().filter(|(id, _)| held(FormId(**id)) && !self.falling.contains_key(*id)) {
                 let f = b.ch.feet;
                 info!("ai [{}] {} {id:08X}: its character stops (dead, restrained or out cold) at ({:.0}, {:.0}, {:.0}), walking at {:.0} units/s", self.clock_text, game.data.name(FormId(id)), f[0], f[1], f[2], b.velocity[0].hypot(b.velocity[1]));
@@ -5241,7 +5270,11 @@ pub fn drive(
     res.core.staggering.clear();
     res.core.staggering.extend(flinches.iter().filter(|(_, f)| now < f.at + f.clip.clip.length()).map(|(v, _)| v.0));
     // So does a creature drawing its stance (#2686), from the frame before.
-    let drawing: HashSet<u32> = stances.iter().filter(|(_, s)| s.holds_in_place()).map(|(v, _)| v.0).collect();
+    res.core.drawing_walk = stances.iter()
+        .filter(|(v, s)| s.holds_in_place() && fighters.as_deref().and_then(|f| f.lock_on(v.0)).is_some()
+            && res.runs(v.0) && s.walk_during_draw())
+        .map(|(v, _)| (v.0, res.alert_speeds(FormId(v.0)).walk)).collect();
+    let drawing: HashSet<u32> = stances.iter().filter(|(v, s)| s.holds_in_place() && !res.walking_draw(v.0)).map(|(v, _)| v.0).collect();
     for id in drawing.difference(&res.core.drawing) {
         info!("actor {id:08X} holds still while it draws its stance");
     }
@@ -5403,6 +5436,7 @@ pub fn drive(
     // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
     let mut budget = pace.count(SPAWNS_PER_FRAME);
     let _span = info_span!("ai::draw_and_place").entered();
+    let mut creature_headings = Vec::new();
     if let Some(p) = phys.as_deref_mut() {
         p.begin_standing_drawn();
     }
@@ -5570,14 +5604,26 @@ pub fn drive(
         // A weapon use's aim is not turned by a lock on another target (one left from
         // before the use took the actor over, [`keeps_lock`]).
         let lock = fighters.as_deref().and_then(|f| f.lock_on(r.actor.0)).filter(|(t, _)| keeps_lock(*t, core.use_aims.get(&r.actor).copied()));
-        let heading = r.drawn_heading(agent, feet, BodyTurn {
-            lock,
-            aim_at: core.aims.get(&r.actor).copied(),
-            on,
-            carried_off: core.carried_off.contains(&r.actor.0),
-            instant: core.instant_speaker == Some(r.actor),
-        }, dt);
+        let scripted_power = core.power_headings.get(&r.actor.0).copied().filter(|_| !on && remote.is_none());
+        let heading = if let Some(yaw) = scripted_power {
+            // SetAngleEx can still turn during the script's tracking window.
+            // Never add a second turn toward a moving target.
+            r.aim_heading = Some(yaw);
+            r.lock_held = None;
+            yaw
+        } else {
+            r.drawn_heading(agent, feet, BodyTurn {
+                lock,
+                aim_at: core.aims.get(&r.actor).copied(),
+                on,
+                carried_off: core.carried_off.contains(&r.actor.0),
+                instant: core.instant_speaker == Some(r.actor),
+            }, dt)
+        };
         let strafe = r.aim_heading.is_some();
+        if scripted_power.is_some() || (r.creature && lock.is_some() && strafe && !on && remote.is_none()) {
+            creature_headings.push((r.actor, heading));
+        }
         // How a fighter facing its target moves (the fight summary): forward, sideways or
         // back, by the angle between its step and its heading.
         if strafe && moving && visible && core.aims.contains_key(&r.actor) {
@@ -5695,6 +5741,14 @@ pub fn drive(
         }
     }
     crate::profile::actor_spawns(spawn_stats.equipment_spawns, spawn_stats.record_spawns);
+    // Scripts read the body's facing, while the walker retains its path heading.
+    if let Some(sim) = sim.as_deref_mut() {
+        for (actor, heading) in creature_headings {
+            if let Ok(state) = sim.world.get(actor) {
+                state.rot[2] = heading;
+            }
+        }
+    }
 }
 
 /// The residents' state when the app exits (smoke tests read it).

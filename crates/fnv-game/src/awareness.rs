@@ -1315,7 +1315,11 @@ impl Game<'_> {
         let restrained = |r| self.extra.get(&r).is_some_and(|e| e.restrained);
         // A knocked-down player stays a target (unconscious.md §5.4) [design].
         let player_down = other == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.knocked_out.is_some() && !e.unconscious && !e.restrained);
-        if self.is_dead(actor) || out(actor) || restrained(actor) || (out(other) && !player_down) {
+        // Detection refreshes hostility between settlements. Keep the current
+        // target eligible through scripted restraint, without acquiring another.
+        let held = restrained(actor) && !(self.restrained_natural_power(actor)
+            && self.awareness.get(actor).is_some_and(|a| a.targets.contains_key(&other)));
+        if self.is_dead(actor) || out(actor) || held || (out(other) && !player_down) || self.is_dead(other) {
             return Some(Hostile::No);
         }
         if forced && self.awareness.forced.contains(&(actor, other)) {
@@ -1909,6 +1913,15 @@ impl Game<'_> {
         self.awareness.actors.iter().any(|(&id, a)| a.hunts(player) && self.present_in_loaded_space(id, space))
     }
 
+    /// A script may restrain an attacker from its power group callback until
+    /// follow-through ends. Keep the existing fight only for that live sequence.
+    /// StartCombat still refuses restrained actors, even inside the callback.
+    pub fn restrained_natural_power(&self, actor: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| e.restrained && !e.dead && !e.out_cold())
+            && self.awareness.get(actor).is_some_and(|a| a.state == State::Combat)
+            && self.knvse.natural_attacks.get(&actor).is_some_and(|a| a.group.ends_with("Power"))
+    }
+
     /// After a round of measurements: every actor's alarms and targets time out and its
     /// state changes as documented; the changes are kept for the engine
     /// ([`Awarenesses::take_changes`]) and the Detection topics are said
@@ -1921,7 +1934,9 @@ impl Game<'_> {
         let mut forced = std::mem::take(&mut self.awareness.forced);
         // A restrained actor's own orders go (#7362); one against a restrained target stays
         // (StartCombat may target it, #4990).
-        let restrained = |g: &Self, r: FormId| g.extra.get(&r).is_some_and(|e| e.restrained);
+        let restrained = |g: &Self, r: FormId| {
+            g.extra.get(&r).is_some_and(|e| e.restrained) && !g.restrained_natural_power(r)
+        };
         forced.retain(|&(actor, target)| {
             self.present(actor) && !self.is_dead(actor) && !self.is_fixture(actor) && !self.combat_disabled(actor) && !restrained(self, actor)
                 && (target == FormId::PLAYER_REF || self.present(target)) && !self.is_dead(target)

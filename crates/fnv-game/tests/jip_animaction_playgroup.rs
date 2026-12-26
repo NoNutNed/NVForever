@@ -203,6 +203,61 @@ fn animaction_fires_on_state_transitions_with_exact_codes_filters_and_removal() 
 }
 
 #[test]
+fn natural_attack_parallel_to_movement_fires_once_per_start() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.anims.driven = true;
+    for (name, code) in [("AttackLeft",26),("AttackRight",32),("AttackPower",92),
+        ("AttackForwardPower",93),("AttackBackPower",94),("AttackLeftPower",95),("AttackRightPower",96)] {
+        assert_eq!(g.anim_group_code(name), Some(code));
+    }
+    for (filter, key) in [("AttackForwardPower", "keyword"), ("93", "numeric")] {
+        q(&mut g, &format!("SetUIFloat \"HUDMainMenu/Probe/_{key}\" 0"));
+        q(&mut g, &format!("SetOnPlayGroupEventHandler (Begin Function {{int grp}}\n\
+            SetUIFloat \"HUDMainMenu/Probe/_{key}\" ((GetUIFloat \"HUDMainMenu/Probe/_{key}\") + 1)\n\
+            End) 1 TestActorA {filter}"));
+    }
+    let actor = FormId(ACTOR_A);
+    let path = r"Creatures\Dog\h2hattackforwardpower.kf";
+    let body = || AnimState { group: Some("Forward"), clip: Some("walk.kf".into()),
+        action: Some(AnimAction::Attack), ..Default::default() };
+    let attack = |serial, time| Some(fnv_game::anim_state::NaturalAttack {
+        serial, time, layers: ["idle.kf", "up.kf", "down.kf"].map(|p| Some(p.into())), path: path.into(), group: "AttackForwardPower",
+    });
+    g.set_anim_state_with_attack(FormId(ACTOR_B), body(), attack(1, 0.0));
+    assert_eq!(g.set_anim_state_with_attack(actor, body(), attack(2, 0.0)), Some(93));
+    assert_eq!(g.set_anim_state_with_attack(actor, body(), attack(2, 0.25)), None);
+    run_src(&mut g, r#"array_var slots
+Begin Function { }
+let slots := TestActorA.GetPlayingAnimSequencePaths
+SetUIFloat "HUDMainMenu/Probe/_slots" (ar_Size slots)
+SetUIFloat "HUDMainMenu/Probe/_layers" ((slots[0] == "idle.kf") && (slots[1] == "walk.kf") && (slots[4] == "Creatures\Dog\h2hattackforwardpower.kf") && (slots[5] == "up.kf") && (slots[6] == "down.kf"))
+End
+"#);
+    assert_eq!(ui(&g, "slots"), 8.);
+    assert_eq!(ui(&g, "layers"), 1.);
+    assert_eq!(g.script_sequence_time(actor, path), 0.25);
+    assert_eq!(g.anim_state(actor).unwrap().group, Some("Forward"));
+    for group in ["Forward", "AttackForwardPower"] {
+        q(&mut g, &format!("SetUIFloat \"HUDMainMenu/Probe/_seen\" (TestActorA.IsAnimPlaying {group})"));
+        assert_eq!(ui(&g, "seen"), 1.0, "{group}");
+    }
+    assert_eq!(g.set_anim_state_with_attack(actor, body(), attack(3, 0.0)), Some(93));
+    assert_eq!(ui(&g, "keyword"), 2.0);
+    assert_eq!(ui(&g, "numeric"), 2.0);
+    let playing = |g: &mut Game<'_>| {
+        q(g, &format!("SetUIFloat \"HUDMainMenu/Probe/_active\" (TestActorA.IsAnimSequencePlaying \"{path}\")"));
+        ui(g, "active")
+    };
+    assert_eq!(playing(&mut g), 1.0);
+    g.set_anim_state(actor, body());
+    assert_eq!(playing(&mut g), 0.0);
+    g.set_anim_state_with_attack(actor, body(), attack(4, 0.0));
+    g.forget_anim_state(actor);
+    assert_eq!(playing(&mut g), 0.0);
+}
+
+#[test]
 fn playgroup_fires_from_script_and_locomotion_with_keywords_and_literal_zero() {
     let f = fixture();
     let mut g = game(&f);

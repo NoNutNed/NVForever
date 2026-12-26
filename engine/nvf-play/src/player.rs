@@ -1310,6 +1310,8 @@ pub struct Lunge {
     pub owed: [f32; 2],
     /// An attack clip that carries the player plays now.
     pub carrying: bool,
+    /// Grounded power attacks replace voluntary walking for this clip sample.
+    pub step_attack: bool,
     /// Where the feet were when it started, for the log at its end.
     from: Option<[f32; 3]>,
     /// A melee blow's knockback on the player and its seconds left
@@ -2402,7 +2404,16 @@ fn step(
             };
             // On the ground the velocity speeds up and slows down (`crate::inertia`); in
             // the air the controller's own rules take the keys' velocity.
-            let [x, y] = if inertia.ground() && c.grounded { inertia.step(key, intent.walk && sprint.0 < crate::sprint::RUN_GAIT_FROM, dt) } else { key };
+            let [x, y] = if lunge.step_attack && c.grounded {
+                // Do not bank pre-swing momentum or reverse input for recovery.
+                // Leave the heading, collision solver and external impulses alone.
+                inertia.reset();
+                [0.0; 2]
+            } else if inertia.ground() && c.grounded {
+                inertia.step(key, intent.walk && sprint.0 < crate::sprint::RUN_GAIT_FROM, dt)
+            } else {
+                key
+            };
             // A code mod's root motion on the ground (Code Mods 0.4 `movement-control`,
             // docs/design/code-mods-0.4-animation.md §6.3) replaces the keys' speed.
             let [x, y] = root_motion.as_deref().and_then(|r| r.player).filter(|_| c.grounded).unwrap_or([x, y]);

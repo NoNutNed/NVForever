@@ -2,6 +2,10 @@
 //! lobby-wide contract. Optional lanes are selected independently per link.
 use super::Reader;
 
+pub(super) const CREATURE_RECOIL: u32 = 91003;
+pub(super) const CREATURE_RANGED: u32 = 91004;
+pub(super) const CREATURE_SWINGS: u32 = 91002;
+pub(super) const PLAYER_POWERS: u32 = 91001;
 pub(super) const JOIN_DIAG: u32 = 8016;
 pub(super) const VOICE: u32 = 32;
 pub(super) const GUEST_PLACE: u32 = 5942;
@@ -24,6 +28,10 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
     match id {
         VOICE => Some("Proximity Voice"),
         JOIN_DIAG => Some("Join Diagnostics"),
+        PLAYER_POWERS => Some("Player Power Attacks"),
+        CREATURE_SWINGS => Some("Creature Attack Animations"),
+        CREATURE_RECOIL => Some("Creature Recoil"),
+        CREATURE_RANGED => Some("Creature Ranged Attacks"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
         6009 => Some("Shared Scene Skip"),

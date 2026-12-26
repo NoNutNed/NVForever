@@ -149,7 +149,7 @@ fn group(dir: MoveDir, fast: bool) -> &'static str {
 }
 
 /// Strip a leading `meshes\` prefix and normalize slashes for kNVSE sequence paths.
-fn strip_meshes(path: &str) -> String {
+pub(crate) fn strip_meshes(path: &str) -> String {
     let p = path.replace('/', "\\");
     match p.get(..7) {
         Some(head) if head.eq_ignore_ascii_case("meshes\\") => p[7..].to_string(),
@@ -171,7 +171,7 @@ fn sequence_info_of(clip: &nvf_assets::anim_play::Clip) -> SequenceInfo {
 
 /// [`tell`]'s per-frame set and list, kept across frames so their memory is reused: the
 /// actors told this frame and the states to hand the game.
-type TellScratch = (HashSet<u32>, Vec<(FormId, AnimState)>);
+type TellScratch = (HashSet<u32>, Vec<(FormId, AnimState, Option<fnv_game::anim_state::NaturalAttack>)>);
 
 #[allow(clippy::too_many_arguments)]
 fn tell(
@@ -257,7 +257,16 @@ fn tell(
             }
         }
         stats.note(rig.reference, &st);
-        updates.push((FormId(rig.reference), st));
+        let natural = pose.and_then(|p| {
+            let a = p.attack.as_ref()?;
+            let mut note = p.natural_attack.clone()?;
+            note.time = a.t;
+            if told_info.insert(note.path.to_ascii_lowercase()) {
+                new_info.push((note.path.to_string(), sequence_info_of(&a.clip.clip)));
+            }
+            Some(note)
+        });
+        updates.push((FormId(rig.reference), st, natural));
         now.insert(rig.reference);
     }
     // The player.
@@ -312,7 +321,7 @@ fn tell(
     });
     let st = AnimState { action: weapon_action.or(idle_action).or(landing), moving, group: Some(group(moving, !walk)), iron_sights, throwing, mine, forced_hit: false, at: 0.0, clip: player_clip };
     stats.note(FormId::PLAYER_REF.0, &st);
-    updates.push((FormId::PLAYER_REF, st));
+    updates.push((FormId::PLAYER_REF, st, None));
     let gone_list: Vec<u32> = told.difference(now).copied().collect();
     for &gone in &gone_list {
         stats.forgotten += 1;
@@ -325,8 +334,12 @@ fn tell(
         for (path, info) in new_info {
             g.set_sequence_info(&path, info);
         }
-        for (actor, st) in updates.drain(..) {
-            g.set_anim_state(actor, st);
+        for (actor, st, attack) in updates.drain(..) {
+            if let Some(code) = g.set_anim_state_with_attack(actor, st, attack) {
+                if crate::npc_combat::trace_creatures() {
+                    info!("runway group actor={:08X} code={code}", actor.0);
+                }
+            }
         }
         for gone in gone_list {
             g.forget_anim_state(FormId(gone));

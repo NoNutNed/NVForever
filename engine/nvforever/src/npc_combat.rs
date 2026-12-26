@@ -588,8 +588,46 @@ impl RangedAttack {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Windup {
+    #[default]
+    Idle,
+    Requested,
+    Bound,
+}
+
+impl Windup {
+    /// The binding pass runs after combat. A missing clip on the first
+    /// frame keeps legacy firing. Losing an existing clip cancels it.
+    pub(crate) fn due(&mut self, sample: Option<(f32, f32)>) -> Option<f32> {
+        let previous = std::mem::take(self);
+        if previous == Self::Idle { return None; }
+        match sample {
+            Some((key, at)) if at < key => { *self = Self::Bound; None }
+            Some((key, _)) => Some(key),
+            None if previous == Self::Requested => Some(0.0),
+            None => None,
+        }
+    }
+}
+
+#[test]
+fn ranged_cue_is_single_use_and_cancellable() {
+    let mut cue = Windup::Requested;
+    assert_eq!(cue.due(Some((1.4, 0.5))), None);
+    assert_eq!(cue.due(Some((1.4, 1.41))), Some(1.4));
+    assert_eq!(cue.due(Some((1.4, 1.6))), None);
+    let mut cancelled = Windup::Requested;
+    cancelled.due(Some((0.7, 0.3)));
+    assert_eq!(cancelled.due(None), None);
+    assert_eq!(cancelled, Windup::Idle);
+    assert_eq!(Windup::Requested.due(None), Some(0.0));
+}
+
 /// One actor in a fight.
 struct Fighter {
+    /// Per target and weapon. Replacing the fighter cancels its pending cue.
+    windup: Windup,
     target: FormId,
     arm: Arm,
     /// Seconds since it first saw its target in this fight; seconds it has fired at it.
@@ -598,6 +636,7 @@ struct Fighter {
     ranged: Option<RangedAttack>,
     /// Seconds to its next blow.
     strike_in: f32,
+    landing: Landing,
     /// That it holds its blows while it swims was logged (`fnv_combat::swim_melee`).
     swim_noted: bool,
     /// The trigger was pulled last frame (a semi-automatic weapon is let go between
@@ -818,6 +857,9 @@ impl Approach {
 /// A fighter's pose this frame, for `attack_anims`.
 #[derive(Debug, Clone, Copy, Default)]
 struct Pose {
+    creature_swing: Option<nvf_coop::repl::CreatureSwing>,
+    remote_player: bool,
+    perk: Option<&'static str>,
     /// Its pitch to its target (radians, negative looks down).
     pitch: f32,
     weapon: Option<FormId>,
@@ -842,6 +884,10 @@ pub struct Fighters {
     /// `body_weapons` to hand the turn on (#2739).
     turns: HashSet<u32>,
     spent: HashSet<u32>,
+    // Consuming the last throwable clears the equipment slot immediately.
+    // Finish the throw before drawing the fallback, including on peers.
+    winding: HashMap<u32, (ActorFire, V3, bool)>,
+    finishing_throws: HashMap<u32, (FormId, f32)>,
     /// Creatures that can use their own attack beside their body guns (`body_weapons`):
     /// one that goes for it first closes in on its target with a gun up ([`fire_closing_in`]).
     own_attack: HashSet<u32>,
@@ -892,6 +938,8 @@ pub struct Fighters {
     /// The power rolls of creatures' lunges on the run (`lunge_band`), a sequence of their own
     /// so the other rolls fall as before.
     lunge_rng: u64,
+    /// Keep recovery samples independent of power selection and attack rolls.
+    landing_rng: u64,
     /// (fighter, target) pairs held back by the Max Targeting FOV, logged once (§17.5).
     fov_waits: std::collections::HashSet<(u32, u32)>,
     /// The player's swings seen so far (`CombatStats::swings`), and when the last began.
@@ -902,6 +950,9 @@ pub struct Fighters {
 /// A co-op puppet's aim (coop.rs), drawn as a fighter's ([`Fighters::set_puppet`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PuppetPose {
+    pub creature_swing: Option<nvf_coop::repl::CreatureSwing>,
+    pub perk: Option<&'static str>,
+    pub player: bool,
     pub pitch: f32,
     pub weapon: Option<FormId>,
     pub sights: bool,
@@ -933,7 +984,7 @@ impl Fighters {
     pub fn set_puppet(&mut self, actor: u32, pose: Option<PuppetPose>) {
         match pose {
             Some(p) => {
-                self.puppets.insert(actor, Pose { pitch: p.pitch, weapon: p.weapon, sights: p.sights, crouched: p.crouched, blocking: p.blocking, ..Pose::default() });
+                self.puppets.insert(actor, Pose { creature_swing: p.creature_swing, remote_player: p.player, perk: p.perk, pitch: p.pitch, weapon: p.weapon, sights: p.sights, crouched: p.crouched, blocking: p.blocking, ..Pose::default() });
             }
             None => {
                 self.puppets.remove(&actor);
@@ -946,6 +997,27 @@ impl Fighters {
     pub fn set_users(&mut self, aims: impl IntoIterator<Item = (u32, UserPose)>) {
         self.users.clear();
         self.users.extend(aims.into_iter().map(|(id, a)| (id, Pose { pitch: a.pitch, weapon: a.weapon, sights: a.sights, distance: a.distance, contact: a.contact, ..Pose::default() })));
+    }
+
+    pub(crate) fn finishing_throw(&self, actor: u32) -> Option<FormId> {
+        self.finishing_throws.get(&actor).map(|(w, _)| *w)
+    }
+
+    // Some(None) means the host explicitly chose the natural stance.
+    pub(crate) fn remote_arm(&self, actor: u32) -> Option<Option<FormId>> {
+        self.puppets.get(&actor).filter(|p| !p.remote_player).map(|p| p.weapon)
+    }
+
+    pub fn creature_swing(&self, actor: u32) -> Option<nvf_coop::repl::CreatureSwing> {
+        self.puppets.get(&actor).and_then(|p| p.creature_swing)
+    }
+
+    pub fn remote_perk(&self, actor: u32) -> Option<&'static str> {
+        self.pose(actor).and_then(|p| p.perk)
+    }
+
+    pub fn remote_player(&self, actor: u32) -> bool {
+        self.pose(actor).is_some_and(|p| p.remote_player)
     }
 
     fn pose(&self, actor: u32) -> Option<&Pose> {
@@ -990,9 +1062,17 @@ impl Fighters {
         self.block_hits.retain(|&id, _| is_loaded(id));
     }
 
+    pub(crate) fn winding_up(&self, actor: u32) -> bool {
+        self.fighters.get(&actor).is_some_and(|f| f.windup != Windup::Idle)
+    }
+
     /// The flat distance from a fighting actor's feet to its target's, units.
     pub fn distance(&self, actor: u32) -> Option<f32> {
         self.poses.get(&actor).map(|p| p.distance)
+    }
+
+    pub(crate) fn landing(&self, actor: u32, clock: f32) -> bool {
+        self.poses.contains_key(&actor) && self.fighters.get(&actor).is_some_and(|f| f.landing.active(clock))
     }
 
     /// How much nearer a melee fighter may come to its target before its body touches
@@ -1203,19 +1283,28 @@ fn pick_power(style: Option<&fnv_game::data::CombatStyleDef>, opp: Opponent, hav
     if have.is_empty() || u * 100.0 >= own.unwrap_or(FALLBACK_POWER_CHANCE) {
         return (None, own.is_none());
     }
+    (power_direction(style, have, v), own.is_none())
+}
+
+// An approach already admitted by the style still needs a direction. Reuse
+// the swing's direction draw without rolling the power chance a second time.
+fn power_direction(style: Option<&fnv_game::data::CombatStyleDef>, have: &[(Power, f32)], v: f32) -> Option<(Power, f32)> {
+    if have.len() < 2 {
+        return have.first().copied();
+    }
     let share = |p: Power| style.map_or(0.0, |s| s.power_attack_dirs[p.index()].max(0.0));
     let total: f32 = have.iter().map(|h| share(h.0)).sum();
     if total <= 0.0 {
-        return (Some(have[((v * have.len() as f32) as usize).min(have.len() - 1)]), own.is_none());
+        return Some(have[((v * have.len() as f32) as usize).min(have.len() - 1)]);
     }
     let mut x = v * total;
     for &h in have {
         x -= share(h.0);
         if x < 0.0 {
-            return (Some(h), own.is_none());
+            return Some(h);
         }
     }
-    (have.last().copied(), own.is_none())
+    have.last().copied()
 }
 
 /// A creature's power attack chance: its style's, as a person's
@@ -1296,7 +1385,7 @@ fn pick_people_power(style: Option<&fnv_game::data::CombatStyleDef>, opp: Oppone
 /// (a deathclaw's) [observed: FalloutNV.esm MESG `HelpCrippling`, "Legs: … Enemies cannot
 /// perform leaping or charging attacks"; hypothesis: the forward power attack is the leap].
 fn no_leaps(have: &[(Power, f32)], lame: bool) -> Vec<(Power, f32)> {
-    have.iter().copied().filter(|(p, _)| !(lame && *p == Power::Forward)).collect()
+    have.iter().copied().filter(|(p, _)| !(lame && matches!(*p, Power::Forward | Power::Left | Power::Right))).collect()
 }
 
 /// A creature closing in at least this fast (units/s, towards its target) may begin a
@@ -1311,6 +1400,107 @@ pub const RUN_ATTACK_MAX: f32 = 200.0;
 /// approach, a creature chasing a player who backed away within [`RUN_ATTACK_MAX`] of
 /// its reach never began a second].
 pub const RUN_ATTACK_AGAIN: f32 = 1.0;
+
+
+/// A completed pursuit leap can leave a brief gap before the next approach.
+/// Use the style's hold interval, independent of the attack selection rolls.
+#[derive(Debug, Clone, Copy, Default)]
+struct Landing {
+    pending: bool,
+    until: f32,
+}
+
+impl Landing {
+    fn finish(&mut self, clock: f32, retreat: f32, hold: f32) {
+        if std::mem::take(&mut self.pending) && retreat >= fnv_ai::alert::CHASE_LEAD_MIN_SPEED {
+            self.until = clock + hold.max(0.0);
+        }
+    }
+
+    fn active(&self, clock: f32) -> bool {
+        clock < self.until
+    }
+}
+
+#[test]
+fn landing_only_follows_a_completed_pursuit_leap() {
+    let mut state = Landing::default();
+    state.finish(1.0, 270.0, 0.5);
+    assert!(!state.active(1.0));
+    state.pending = true;
+    state.finish(2.0, 0.0, 0.5);
+    assert!(!state.active(2.0));
+    state.pending = true;
+    state.finish(3.0, 270.0, 0.5);
+    assert!(state.active(3.49));
+    state.finish(3.49, 270.0, 0.5);
+    assert!(!state.active(3.5));
+}
+
+
+/// Additional start distance the playing clip can cover by impact. Use actual
+/// root travel, not full-clip displacement or a second layer of chase velocity.
+fn impact_band(travel: f32, scale: f32, retreat: f32, hit: f32) -> f32 {
+    (travel * scale - retreat.max(0.0) * hit).max(0.0)
+}
+
+/// Estimate the extra distance a selected power can close before its Hit.
+/// Standing powers may bridge a short gap. Backward powers stay close-only.
+fn launch_extension(index: usize, travel: &[f32; 5], scale: f32, retreat: f32, hit: f32, strike: f32) -> f32 {
+    if index == 2 || index >= travel.len() || !(scale > 0.0 && hit > 0.0)
+        || ![scale, retreat, hit, strike].iter().all(|v| v.is_finite()) || !travel[index].is_finite() {
+        return 0.0;
+    }
+    let net = impact_band(travel[index], scale, retreat, hit);
+    approach_band(net, strike, travel[0] > 0.0)
+}
+
+#[test]
+fn launch_is_per_clip_and_never_extends_damage_reach() {
+    let travel = [0.0, 380.0, 900.0, 190.0, 0.0];
+    assert_eq!(launch_extension(1, &travel, 1.0, 100.0, 0.5, 110.0), 220.0);
+    assert_eq!(launch_extension(2, &travel, 1.0, 100.0, 0.5, 110.0), 0.0);
+    assert_eq!(launch_extension(3, &travel, 1.0, 100.0, 1.0, 110.0), 0.0);
+    assert_eq!(launch_extension(1, &travel, 1.0, f32::NAN, 0.5, 110.0), 0.0);
+}
+
+
+/// A short travelling standing power can bridge the final gap. Otherwise
+/// reserve ordinary reach for contact, rather than adding it to a long leap.
+fn approach_band(travel: f32, strike: f32, short: bool) -> f32 {
+    if short { travel } else { (travel - strike).max(0.0) }
+}
+
+#[test]
+fn approach_depends_on_the_available_motion() {
+    assert_eq!(approach_band(209.0, 138.0, false), 71.0);
+    assert_eq!(approach_band(82.0, 138.0, false), 0.0);
+    assert_eq!(approach_band(430.0, 110.0, true), 430.0);
+}
+
+#[test]
+fn pursuit_uses_each_available_direction_at_its_own_hit() {
+    let travel = [0.0, 381.0, 0.0, 383.0, 390.0];
+    assert!(launch_extension(Power::Right.index(), &travel, 1.0, 273.0, 0.667, 0.0) > 200.0);
+    assert_eq!(launch_extension(Power::Left.index(), &travel, 1.0, 273.0, 1.5, 0.0), 0.0);
+    assert_eq!(launch_extension(Power::Forward.index(), &travel, 1.0, 0.0, 0.0, 0.0), 0.0);
+    assert_eq!(launch_extension(Power::Left.index(), &[0.0; 5], 1.0, 0.0, 0.667, 0.0), 0.0);
+    assert!(power_direction(None, &[], 0.2).is_none());
+    let choices = [(Power::Forward, 0.67), (Power::Right, 0.67)];
+    assert_eq!(power_direction(None, &choices, 0.9), Some(choices[1]));
+}
+
+#[test]
+fn runway_bite_ranges() {
+    let reach = 110.0;
+    let far = reach + impact_band(765.66, 1.0, 273.0, 1.233);
+    assert!(far > 490.0 && far < 600.0);
+    assert_eq!(impact_band(148.0, 1.0, 273.0, 1.0), 0.0);
+    assert_eq!(impact_band(148.0, 0.8, 0.0, 1.0), 148.0 * 0.8);
+    assert_eq!(impact_band(0.0, 1.0, -120.0, 0.5), 0.0);
+}
+
+
 /// A target's measured speed above this is a move by a script or a physics snap, not
 /// its pace, units/s ([`closing_speed`]) [engineering choice].
 pub const TARGET_SPEED_MAX: f32 = 2000.0;
@@ -1523,6 +1713,41 @@ pub fn creature_spacing(bodies: Option<f32>, reach: f32) -> (f32, f32) {
     ((b + MELEE_STOP_GAP).max(reach - MELEE_STOP_SHORT), (b + MELEE_HIT_GAP).max(reach))
 }
 
+pub(crate) fn trace_creatures() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_TRACE_CREATURES").as_deref() == Ok("1"))
+}
+
+// Preserve the shipped streams unless the runway explicitly requests a trial.
+fn trial_stream(base: u64, trial: u32) -> u64 {
+    let value = base ^ u64::from(trial).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    if value == 0 { base } else { value }
+}
+
+fn creature_stream(base: u64) -> u64 {
+    static TRIAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let trial = *TRIAL.get_or_init(|| {
+        if !trace_creatures() { return 0; }
+        let seed = std::env::var("NVF_PLAY_TEST_CREATURE_SEED").ok()
+            .and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+        info!("runway creature seed={seed}");
+        seed
+    });
+    trial_stream(base, trial)
+}
+
+#[test]
+fn trial_stream_preserves_defaults_and_separates_draws() {
+    let base = 0xD1B5_4A32_D192_ED03;
+    assert_eq!(trial_stream(base, 0), base);
+    let mut draws = std::collections::HashSet::new();
+    for seed in 1..=32 {
+        let mut state = trial_stream(base, seed);
+        assert_ne!(state, 0);
+        assert!(draws.insert(next_unit(&mut state).to_bits()));
+    }
+}
+
 /// Combat's snapshot of walking blocks, absent from the drawn-block list [design:
 /// nvf_play::player, #2535]. An ordinary walking character supplies the other body
 /// of a widened pair, even after the creature stops; ordinary pairs retain their
@@ -1603,6 +1828,23 @@ impl<'a> CombatBodies<'a> {
 /// where the actor is ([`CombatBodies::gap_at`]) [design, #3256: a torso that leans or a
 /// long body reaches ahead by less; the stale blocks seen were hundreds of units off].
 pub const STALE_BLOCK: f32 = 48.0;
+
+// Reach bounds the longitudinal extent. The combined collision radii bound
+// lateral overlap with the strike axis. If unavailable, keep the forward half.
+fn power_contact(distance: f32, off: f32, radii: Option<f32>) -> bool {
+    off < std::f32::consts::FRAC_PI_2 && radii.filter(|r| r.is_finite() && *r > 0.0)
+        .is_none_or(|width| distance * off.sin().abs() <= width)
+}
+
+#[test]
+fn restrained_power_checks_lateral_overlap_and_cannot_hit_behind() {
+    assert!(power_contact(150.0, 0.0, Some(50.0)));
+    assert!(power_contact(80.0, 0.5, Some(50.0)));
+    assert!(!power_contact(150.0, 0.5, Some(50.0)));
+    assert!(!power_contact(20.0, 2.0, Some(50.0)));
+    assert!(!power_contact(20.0, 2.0, None));
+    assert!(power_contact(100.0, 0.3, None));
+}
 
 /// The strike-range decision shared by melee attacks and their pending blows
 /// [design: fight, melee_spacing, creature_spacing].
@@ -1964,6 +2206,8 @@ fn keep_fighter_while_target_absent(fighter: &mut Fighter, state: State, target_
 }
 
 fn hold_for_use(x: &mut Fighter) {
+    x.windup = Windup::Idle;
+    x.landing = Landing::default();
     x.blows.clear();
     x.swing = None;
     x.block = None;
@@ -2004,7 +2248,7 @@ pub(crate) fn fight(
     (nav, location, mut battle, residents): Where,
     actors: Query<Fought>,
     (held, body, body_melee, body_away): Drawn,
-    (muzzles, nodes, staged): (Query<(&Muzzle, &GlobalTransform)>, Query<&GlobalTransform>, crate::world::StagedHold),
+    (muzzles, nodes, staged, clips): (Query<(&Muzzle, &GlobalTransform)>, Query<&GlobalTransform>, crate::world::StagedHold, Query<(&ActorRig, &crate::attack_anims::CombatPose)>),
     (mut fire, mut strike, mut anims): (MessageWriter<ActorFire>, MessageWriter<ActorStrike>, MessageWriter<PlayAttack>),
     (mut times, shooters, door): (ResMut<AttackTimes>, Option<Res<crate::use_weapon::Shooters>>, Option<Res<nvf_play::seamless::Staged>>),
     (cstats, control, mut grenade_probe): (Option<Res<CombatStats>>, Option<Res<PlayerControl>>, ResMut<nvf_play::combat::held_grenade_probe::Probe>),
@@ -2071,7 +2315,7 @@ pub(crate) fn fight(
         f.stance_rng = 0x2545_F491_4F6C_DD1D;
     }
     if f.power_rng == 0 {
-        f.power_rng = 0xD1B5_4A32_D192_ED03;
+        f.power_rng = creature_stream(0xD1B5_4A32_D192_ED03);
     }
     if f.people_power_rng == 0 {
         f.people_power_rng = 0x2545_F491_4F6C_DD1D;
@@ -2080,7 +2324,10 @@ pub(crate) fn fight(
         f.swing_rng = 0x9E37_79B9_7F4A_7C15;
     }
     if f.lunge_rng == 0 {
-        f.lunge_rng = 0x94D0_49BB_1331_11EB;
+        f.lunge_rng = creature_stream(0x94D0_49BB_1331_11EB);
+    }
+    if f.landing_rng == 0 {
+        f.landing_rng = creature_stream(0xC17A_5EED_896D_A125);
     }
     if f.maneuver_rng == 0 {
         f.maneuver_rng = 0xBF58_476D_1CE4_E5B9;
@@ -2092,6 +2339,7 @@ pub(crate) fn fight(
     // Live grenades, to get away from (§17.7).
     let grenades = c.live_grenades();
     let clock = time.elapsed_secs();
+    f.finishing_throws.retain(|_, (_, until)| clock < *until);
     let space = location.as_deref().map(|l| l.interior.map_or(Space::World(l.world), Space::Interior));
     let nav = nav.as_deref().map(|n| n.graph.as_ref());
     let mut still: Vec<u32> = Vec::new();
@@ -2115,10 +2363,53 @@ pub(crate) fn fight(
         // the clock there for crimes that expired (#2467).
         rt.game.begin_faction_frame();
         let g = &mut rt.game;
+        // Shot and inventory change belong to the Release frame. Losing the
+        // active throw (including death or stagger) cancels the pending shot.
+        if !f.winding.is_empty() {
+            f.winding.retain(|&id, (shot, aim_at, bomb)| {
+                let Some(&(_, eyes, _)) = places.get(&id) else { return false };
+                let Some((rig, pose)) = clips.iter().find(|(r, _)| r.reference == id) else { return false };
+                let Some(a) = pose.attack.as_ref().filter(|a| a.kind == Move::Attack && !a.melee) else { return false };
+                let key = a.throw_at();
+                if a.t < key { return true; }
+                let me = shot.shooter;
+                let w = shot.weapon;
+                if !matches!(g.world.remove_item(me, w, 1), Ok(1)) { return false; }
+                let left = g.world.peek(me).and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.free_count(w));
+                if left == 0 {
+                    f.finishing_throws.insert(id, (w, clock + (a.len - a.t).max(0.0)));
+                }
+                // The Ghost weapons have no muzzle. Sample the animated hand
+                // now, not the eye position from the start of the wind-up.
+                let hand = embedded_node_index(&rig.skel.names, "Bip01 R Hand")
+                    .and_then(|i| nodes.get(*rig.nodes.get(i)?).ok())
+                    .map(|n| bevy_to_game(n.translation()).to_array())
+                    .filter(|p| vec::len(vec::sub(*p, eyes)) < 160.0);
+                let origin = hand.unwrap_or(eyes);
+                let ballistics = c.projectile_ballistics(&g.world, Some(g), me, w, gravity);
+                shot.origin = origin;
+                shot.muzzle = hand;
+                let delta = vec::sub(*aim_at, origin);
+                let straight = vec::scale(delta, 1.0 / vec::len(delta).max(1.0));
+                shot.aim = crate::use_weapon::aim_dir(origin, *aim_at, ballistics, straight);
+                fire.write(*shot);
+                if *bomb {
+                    f.stats.grenades += 1;
+                    info!("npc combat: {me} throws {} at release (blast); {left} left", g.data.name(w));
+                } else {
+                    info!("npc combat: {me} throws a spear at release; {left} left");
+                }
+                if trace_creatures() {
+                    info!("creature release actor={id:08X} weapon={w} key={key:.5} clip={:.5} hand={}", a.t, hand.is_some());
+                }
+                false
+            });
+        }
         // Blocked blows: the attacker recoils, the blocker plays its block hit (§14.3).
         for b in &blocked_blows {
             if let Some(x) = f.fighters.get_mut(&b.attacker.0) {
                 x.recoil_until = clock + stance::RECOIL_SECONDS;
+                x.landing = Landing::default();
                 x.blows.clear();
                 x.swing = None;
                 f.stats.recoils += 1;
@@ -2138,7 +2429,7 @@ pub(crate) fn fight(
         }
         // No use is taken over until the fight says so again this frame.
         g.weapon_uses_untaken();
-        for (_, rig, global, _, hold, _, _, flinch, idle, loco) in &actors {
+        for (entity, rig, global, _, hold, _, _, flinch, idle, loco) in &actors {
             let id = rig.reference;
             let me = FormId(id);
             let Some(&(feet, eyes, scale)) = places.get(&id) else { continue };
@@ -2237,21 +2528,40 @@ pub(crate) fn fight(
                 }
                 continue;
             }
-            let melee_only = style.is_some_and(|s| s.weapon_restrictions == 1);
-            // Melee Only is "melee/hand-to-hand as their primary weapon" [documented: GECK
-            // wiki Combat Style], not their only one: a creature with a body gun and an
-            // attack of its own fires the gun from afar, closing in all the time, and then
-            // strikes [observed: lakelurk and centaur, combat-ai.md §19, #9851].
-            // So does one whose flame reaches less far than the distance it starts shots from
-            // (`body_weapons`): it only breathes fire at a target it cannot get to (#9836).
-            let fires_closing_in = own_beside_gun.contains(&id) && (melee_only || f.melee_first.contains_key(&id));
+            let managed = times.creature_melee && strikes_near.contains(&id);
+            let melee_only = style.is_some_and(|s| s.weapon_restrictions == 1)
+                && !(managed && weapons.get(&id).is_some_and(|w| crate::body_weapons::mixed_weapon(g, me).is_some_and(|(mixed, _)| mixed == *w)));
+            let fires_closing_in = !managed && own_beside_gun.contains(&id) && (melee_only || f.melee_first.contains_key(&id));
             // Ranged Only: "will always use ranged weapons as their primary weapon"
             // [documented: GECK wiki Combat Style] (a creature's body arms: `body_weapons`).
             let ranged_only = style.is_some_and(|s| s.weapon_restrictions == 2);
             // A creature with nothing in its hands fights with an embedded gun whose node its
-            // skeleton has (WEAP NNAM; module notes), unless it chose to put it away.
-            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).filter(|_| !guns_away.contains(&id)).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names)));
+            // skeleton has (WEAP NNAM; module notes).
+            // Once body_weapons has taken a creature off its gun, searching its
+            // inventory again here would fire the holstered gun instead of biting.
+            let mut held = weapons.get(&id).copied();
+            if !managed && !guns_away.contains(&id) && held.is_none() {
+                held = rigs.get(&id).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names));
+            }
+            if managed && melee_only && held.is_some_and(|w| c.forms.weapons.get(&w).is_some_and(|ws| ws.embedded && is_gun(c, ws, w))) {
+                held = None;
+            }
+            let ghost = times.creature_melee && ranged_only && rig.skeleton.to_ascii_lowercase().contains("ghosts");
+            let finishing = f.finishing_throw(id).or_else(|| f.winding.get(&id).map(|(shot, ..)| shot.weapon));
+            if let Some(w) = finishing {
+                held = Some(w);
+            } else if ghost && !g.prevent_weapon_switch(me) {
+                if let Some(w) = ghost_weapon(c, g, me, held, flat(feet, tfeet)) {
+                    if held != Some(w) && g.world.equip(me, w).is_ok() {
+                        info!("npc combat: {me} takes up {:?} from its inventory", c.forms.weapons[&w].edid);
+                        held = Some(w);
+                    }
+                }
+            }
             let arm = arm_of(c, g, held, me, scale, melee_only && !fires_closing_in, rigs.get(&id).map(|r| r.skeleton.as_str()));
+            if times.creature_melee {
+                times.set_ground(id, matches!(arm, Arm::Creature(..)) && !g.flies(me) && !g.is_immobile(me));
+            }
             // Its strength, and its target's, for the threat ratios.
             let (health, full) = g.health_now_and_full(me);
             // How spent it is, for its dodges and power attacks (§17.1, §17.3).
@@ -2345,12 +2655,14 @@ pub(crate) fn fight(
                 f.fighters.insert(
                     id,
                     Fighter {
+                        windup: Windup::Idle,
                         target,
                         arm: arm.clone(),
                         seen_for: 0.0,
                         firing_for: 0.0,
                         ranged,
                         strike_in: 0.0,
+                        landing: Landing::default(),
                         swim_noted: false,
                         pulled: false,
                         blows: Vec::new(),
@@ -3234,13 +3546,15 @@ pub(crate) fn fight(
             // target through every phase of the attack [observed 2026-10-25, observer
             // campaign fiend_facing]. Not while it flees ([`runs_off`]).
             let running_off = runs_off(flight);
-            // One of the Ghost People dodges with a sidestep (§17.1; `Residents::sidesteps`:
-            // its folder has the steps left, right and back) and faces its target for the
-            // dodge, its legs stepping, as a person's do [design, #8449].
-            // The same for its step back from a target too near (a grenade's blast):
-            // turned away to walk, it lost sight of its target and came back.
+            let restrained_power = !person && g.restrained_natural_power(me);
+            // Keep navigation steering independent of the visible melee target.
             let stepping = fighter.dodge.is_some() || g.awareness.tactics.posts.get(&me).is_some_and(|p| p.kind == PostKind::BackOff);
-            if !person && stepping && sees && residents.as_deref().is_some_and(|r| r.runs(id) && r.sidesteps(me)) {
+            if !person && !restrained_power && sees && ((stepping && residents.as_deref().is_some_and(|r| r.runs(id) && r.sidesteps(me)))
+                || (matches!(arm, Arm::Creature(..)) && !running_off && !reacting
+                && staggering.is_none() && idle_holds.is_none()
+                && rigs.get(&id).is_some_and(|r| times.commits(id, &r.skeleton))
+                && residents.as_deref().is_some_and(|r| r.runs(id))))
+            {
                 f.locks.insert(id, (target.0, tfeet));
             }
             // Who the AI does not run stands as it was put (and fires as it stands, above).
@@ -3417,7 +3731,9 @@ pub(crate) fn fight(
             // Off its feet in a code mod's physical rig (`codemod_rig.rs`): no attack
             // until it stands again (code-mods-0.4-animation.md §6.5) [design].
             let rig_stunned = motion.as_deref().is_some_and(|m| m.stunned.contains(&id));
-            let ready = sees
+            let ready = sees && finishing.is_none()
+                && !restrained_power
+                && !residents.as_deref().is_some_and(|r| r.walking_draw(id))
                 && !in_water_hold
                 && !rig_stunned
                 && facing
@@ -3458,7 +3774,7 @@ pub(crate) fn fight(
             } else {
                 g.awareness.aiming.remove(&me);
             }
-            f.poses.insert(id, Pose { pitch, weapon: weapons.get(&id).copied(), sights, crouched, blocking: fighter.block.is_some(), distance: away, stop: None, contact: None });
+            f.poses.insert(id, Pose { creature_swing: None, remote_player: false, perk: None, pitch, weapon: held, sights, crouched, blocking: fighter.block.is_some(), distance: away, stop: None, contact: None });
             if grenade_probe.actor() == Some(me) {
                 grenade_probe.observe(g, &c.forms, nvf_play::combat::held_grenade_probe::Frame {
                     clock, dt, actor: me, target, selected: g.held_weapon(me).map(|(w, _)| w), held: weapons.get(&id).copied(),
@@ -3482,16 +3798,13 @@ pub(crate) fn fight(
                     // cannot fall through to a firearm cycle or its pending shots.
                     let previous = f.grenade_at.get(&id).copied();
                     let mut deadline = previous;
-                    // People, and of the creatures the Ghost People alone (#8449; owner
-                    // decision 2026-12-19: `fnv_game::ghost_people`); a Ghost holds a
-                    // grenade where its folder has the stance (`outfits::arm_creatures`).
-                    let input = ThrowInput { target, clock, ready: ready && !fleeing && (person || g.is_ghost_people(me)), origin: eyes, target_at: tfeet, gravity };
+                    let input = ThrowInput { target, clock, ready: ready && !fleeing && (person || ghost || g.is_ghost_people(me)), origin: eyes, target_at: tfeet, gravity };
                     let decision = npc_grenades::plan(
                         &mut deadline,
                         input,
                         g,
                         // Not a live unit planted on it (`Extra::live`, #1640).
-                        |g| g.world.peek(me).and_then(|s| s.inventory.as_ref()).and_then(|inv| npc_grenades::carried(&c.forms, inv.free_iter())),
+                        |g| g.world.peek(me).and_then(|s| s.inventory.as_ref()).and_then(|inv| npc_grenades::carried(&c.forms, inv.free_iter().filter(|(item, _)| !ghost || Some(*item) == held))),
                         |g, gr| {
                             let spares = style.is_none_or(|s| g.spares_spectators(me, s));
                             let ignores_group = style.is_some_and(|s| s.ignore_damaging_group);
@@ -3519,7 +3832,13 @@ pub(crate) fn fight(
                             info!("npc combat: {me_name} keeps its grenade: {} would be caught in its blast at {target_name} (radius {:.0})", tactics::who(g, by), gr.blast);
                         }
                         Decision::Throw(throw) => {
-                            if let Some(throw) = npc_grenades::commit(throw, |weapon| g.world.remove_item(me, weapon, 1)) {
+                            if ghost {
+                                let w = throw.grenade.weapon;
+                                let shot = ActorFire { shooter: me, weapon: w, origin: throw.origin, aim: throw.aim, cone: GRENADE_CONE, muzzle: None, harmless: false, sure: None };
+                                f.winding.insert(id, (shot, tfeet, true));
+                                anims.write(PlayAttack { actor: id, weapon: Some(w), melee: false, sights: false, kind: Move::Attack, power: None, swing: None });
+                                g.attack_line(me, Some(target), false, true);
+                            } else if let Some(throw) = npc_grenades::commit(throw, |weapon| g.world.remove_item(me, weapon, 1)) {
                                 let gr = throw.grenade;
                                 fire.write(ActorFire { shooter: me, weapon: gr.weapon, origin: throw.origin, aim: throw.aim, cone: GRENADE_CONE, muzzle: None, harmless: false, sure: None });
                                 anims.write(PlayAttack { actor: id, weapon: Some(gr.weapon), melee: false, sights: false, kind: Move::Attack, power: None, swing: None });
@@ -3632,6 +3951,34 @@ pub(crate) fn fight(
                             fighter.firing_for = 0.0;
                         }
                     }
+                    // Start the bound clip before pulling the gun trigger. No
+                    // magazine, burst or projectile state changes until its key.
+                    // The regular line, aim, interruption and muzzle checks run
+                    // again on the release frame. Sustained shots keep Fire Rate.
+                    let timed = times.creature_melee && !person && ws.embedded
+                        && rig.skeleton.to_ascii_lowercase().contains("creatures");
+                    let mut released = None;
+                    if timed {
+                        let playing = clips.get(entity).ok().and_then(|(_, pose)| pose.attack.as_ref());
+                        let sample = playing.and_then(|a| a.body_shot.filter(|(weapon, _)| weapon == w).map(|(_, key)| (key, a.t)));
+                        let sustained = ws.automatic && playing.is_some_and(|a| a.sustaining(*w));
+                        if fighter.windup != Windup::Idle {
+                            let due = fighter.windup.due(sample);
+                            if staggering.is_some() || rig_stunned || fleeing || idle_holds.is_some() {
+                                fighter.windup = Windup::Idle;
+                                trigger = false;
+                            } else {
+                                trigger &= due.is_some();
+                                if trigger { released = due; }
+                            }
+                        } else if trigger && !sustained {
+                            if matches!(cycle.phase, GunPhase::Ready) && (cycle.no_ammo || cycle.magazine >= cycle.ammo_use) {
+                                fighter.windup = Windup::Requested;
+                                anims.write(PlayAttack { actor: id, weapon: Some(*w), melee: false, sights: fighter.sights, kind: Move::Attack, power: None, swing: None });
+                            }
+                            trigger = false;
+                        }
+                    }
                     fighter.pulled = trigger;
                     if !trigger {
                         // A burst cut short: the next pull starts a fresh one.
@@ -3648,6 +3995,12 @@ pub(crate) fn fight(
                     }
                     let rounds = cycle.timing.rounds;
                     let events = cycle.step(&c.tuning, Input { trigger, reload: empty && !reloading, dt, carried: u32::MAX / 2 });
+                    // Semi-auto interval already includes the clip's lead-in.
+                    if let Some(key) = released.filter(|_| !ws.automatic) {
+                        if let GunPhase::Cooldown { left } = &mut cycle.phase {
+                            *left = (*left - key).max(0.0);
+                        }
+                    }
                     let (magazine, reload_secs) = ((cycle.magazine, cycle.clip_size), cycle.timing.reload);
                     for e in events {
                         match e {
@@ -3718,8 +4071,19 @@ pub(crate) fn fight(
                                 let actor_spread = shot_spread(&c.rules, &c.tuning, ws, &st, g.gun_wobble_off(me));
                                 g.other.jg9.spreads.insert(me, actor_spread);
                                 let cone = spread::cone_deg(actor_spread, 0.0, ws, &[]) + settling(fighter.firing_for);
-                                fire.write(ActorFire { shooter: me, weapon: *w, origin, aim, cone, muzzle, harmless: false, sure: None });
-                                anims.write(PlayAttack { actor: id, weapon: Some(*w), melee: false, sights: fighter.sights, kind: Move::Attack, power: None, swing: None });
+                                let shot = ActorFire { shooter: me, weapon: *w, origin, aim, cone, muzzle, harmless: false, sure: None };
+                                if ghost && ghost_spear(ws.edid.as_deref()) {
+                                    f.winding.insert(id, (shot, aim_at, false));
+                                } else {
+                                    fire.write(shot);
+                                }
+                                if released.is_none() {
+                                    anims.write(PlayAttack { actor: id, weapon: Some(*w), melee: false, sights: fighter.sights, kind: Move::Attack, power: None, swing: None });
+                                }
+                                if timed && trace_creatures() {
+                                    let at = clips.get(entity).ok().and_then(|(_, pose)| pose.attack.as_ref()).map_or(-1.0, |a| a.t);
+                                    info!("body launch actor={id:08X} weapon={w} key={released:?} clip={at:.5}");
+                                }
                                 f.stats.shots += 1;
                                 if fires_closing_in {
                                     f.melee_first_shot.insert(id, clock);
@@ -3790,6 +4154,10 @@ pub(crate) fn fight(
                     f.stats.melee_closest = Some(f.stats.melee_closest.map_or(away, |c| c.min(away)));
                     fighter.strike_in = (fighter.strike_in - dt).max(0.0);
                     let near = in_melee_reach(&arm, away, gap, radii, reach);
+                    let trace = matches!(arm, Arm::Creature(..)) && trace_creatures();
+                    if !times.creature_melee || !ready || fleeing || fighter.swing.is_none() && fighter.landing.pending {
+                        fighter.landing = Landing::default();
+                    }
                     // The last blow's clip, once started: its blow lands at its own `Hit`
                     // key, and the next decision comes at its `a:` key (module notes).
                     if let Some(sw) = fighter.swing.as_mut() {
@@ -3803,6 +4171,14 @@ pub(crate) fn fight(
                             fighter.strike_in = sw.ready_in(fighter.strike_in);
                         }
                         if sw.t > sw.ends_at() {
+                            if fighter.landing.pending && sw.clip.is_some() {
+                                let retreat = target_away(fighter.target_velocity, [tfeet[0]-feet[0], tfeet[1]-feet[1]]);
+                                let hold = stance::between(style.map_or((0.5, 1.5), |s| s.hold_timer), next_unit(&mut f.landing_rng));
+                                fighter.landing.finish(clock, retreat, hold);
+                                if trace {
+                                    info!("runway landing actor={id:08X} time={clock:.5} retreat={retreat:.3} hold={hold:.3} until={:.5}", fighter.landing.until);
+                                }
+                            }
                             fighter.swing = None;
                         }
                     }
@@ -3814,6 +4190,16 @@ pub(crate) fn fight(
                     let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut fighter.blows).into_iter().partition(|b| b.0 <= 0.0);
                     fighter.blows = wait;
                     for (_, b) in due {
+                        // A committed lunge cannot redirect an already-launched blow.
+                        let near = near && (!restrained_power || (target == b.target
+                            && power_contact(away, off, radii.or_else(|| gap.map(|d| away - d)))));
+                        if trace {
+                            if restrained_power {
+                                info!("runway commitment actor={id:08X} time={clock:.5} off={:.2} radii={radii:?} contact={near}", off.to_degrees());
+                            }
+                            let limit = creature_spacing(gap.map(|g| away - g), reach).1;
+                            info!("runway impact actor={id:08X} time={clock:.5} distance={away:.3} limit={limit:.3} near={near} feet={feet:?} target={tfeet:?} recovery={:.4} intended={:?} current={target:?}", fighter.strike_in, b.target);
+                        }
                         if near {
                             strike.write(ActorStrike { point: tchest, ..b });
                         } else {
@@ -3837,6 +4223,7 @@ pub(crate) fn fight(
                             }
                         }
                     }
+                    let ready = ready && !fighter.landing.active(clock);
                     let rushing = fighter.rush == Some(true);
                     // A creature closing in fast may begin its blow on the run, short of its
                     // reach, by the time its clip takes to reach the `Hit` key: a forward
@@ -3848,6 +4235,7 @@ pub(crate) fn fight(
                     let mut early: Option<(Vec<(Power, f32)>, bool)> = None;
                     // Whether a lunge would still find the target within reach at its
                     // `Hit` key (`lunge_reaches`); within reach as on the run.
+                    let mut use_style_for_leap = false;
                     let mut lunge_lands = true;
                     if let Arm::Creature(..) = &arm {
                         let (stop_at, strike_at) = creature_spacing(gap.map(|gap| away - gap), reach);
@@ -3855,6 +4243,27 @@ pub(crate) fn fight(
                         // Where a lunge stops: the bodies touching (`Fighters::lunge_room`).
                         let contact = gap.map_or(stop_at, |gp| away - gp);
                         let retreat = target_away(fighter.target_velocity, to);
+
+                        let committed = rigs.get(&id).is_some_and(|r| times.commits(id, &r.skeleton));
+
+                        let impact = times.impact_travel.get(&id).copied().unwrap_or_default();
+                        let short_travel = committed && impact[Power::Normal.index()] > 0.0;
+                        // Use the same stand-off for a leap as for walking. A retreating
+                        // target still allows the closer approach used by chase_stop.
+                        let contact = if committed {
+                            let limit = if short_travel {
+                                // Original runway hits often landed inside normal walk spacing.
+                                (strike_at - MELEE_HIT_GAP).max(contact)
+                            } else {
+                                chase_stop(stop_at, gap.map(|gp| away - gp), retreat)
+                            };
+                            if let Some(p) = f.poses.get_mut(&id) {
+                                p.contact = Some(limit);
+                            }
+                            limit
+                        } else {
+                            contact
+                        };
                         let run = residents.as_deref().map_or(f32::INFINITY, |r| r.alert_speeds(me).run * g.awareness.pace_of(me));
                         let closing = closing_speed(fighter.velocity, fighter.target_velocity, to, run * 1.1);
                         let hit_normal = times.hit.get(&id).copied().unwrap_or(DEFAULT_HIT);
@@ -3866,24 +4275,48 @@ pub(crate) fn fight(
                             .and_then(|have| have.iter().copied().find(|p| p.0 == Power::Forward))
                             .filter(|_| !lame)
                             .filter(|p| {
-                                lunge_lands = lunge_reaches(retreat, p.1, strike_at - contact);
+                                lunge_lands = if committed {
+                                    impact[1] * scale + strike_at - contact >= retreat.max(0.0) * p.1
+                                } else {
+                                    lunge_reaches(retreat, p.1, strike_at - contact)
+                                };
                                 lunge_lands
                             });
-                        let band_normal = lunge_band(closing, hit_normal);
-                        let band_forward = forward.map_or(0.0, |p| lunge_band(closing, p.1));
+                        // A planted normal attack cannot close a gap. Only a travelling
+                        // power attack may start outside reach in the local mode.
+                        let band_normal = if committed { 0.0 } else { lunge_band(closing, hit_normal) };
+                        let available = times.powers.get(&id).map(Vec::as_slice).unwrap_or_default();
+                        let pursuit = retreat >= fnv_ai::alert::CHASE_LEAD_MIN_SPEED;
+                        let directional = committed && !lame && (closing >= RUN_ATTACK_SPEED || pursuit);
+                        let band_for = |(p, hit): (Power, f32)| launch_extension(p.index(), &impact, scale, retreat, hit, strike_at);
+                        let (approach, band_forward) = if committed {
+                            let band = if directional {
+                                available.iter().copied().map(band_for).fold(0.0, f32::max)
+                            } else { 0.0 };
+                            (None, band)
+                        } else {
+                            (forward, forward.map_or(0.0, |p| lunge_band(closing, p.1)))
+                        };
                         let band = band_normal.max(band_forward);
                         // Rolled again only once the target is beyond the widest band (a
                         // frame without a physics step reads as standing still), or it
                         // has been short of its target for a while since (a target that
                         // keeps backing away within the band).
-                        if !near && (away > strike_at + RUN_ATTACK_MAX || clock - fighter.lunge_at >= RUN_ATTACK_AGAIN) {
+                        if !near && (away > strike_at + RUN_ATTACK_MAX.max(band_forward) || clock - fighter.lunge_at >= RUN_ATTACK_AGAIN) {
                             fighter.lunge_rolled = false;
                         }
                         let in_band = !near && band > 0.0 && away <= strike_at + band;
                         if in_band && !fighter.lunge_rolled && ready && !fleeing && fighter.strike_in <= 0.0 && (feet[2] - tfeet[2]).abs() < 128.0 {
                             fighter.lunge_rolled = true;
                             fighter.lunge_at = clock;
-                            let lunge = forward.filter(|_| away <= strike_at + band_forward).into_iter().collect::<Vec<_>>();
+                            let lunge = if directional {
+                                available.iter().copied().filter(|&p| {
+                                    let extra = band_for(p);
+                                    extra > 0.0 && away <= strike_at + extra
+                                }).collect::<Vec<_>>()
+                            } else {
+                                approach.filter(|_| away <= strike_at + band_forward).into_iter().collect()
+                            };
                             let ordinary_ok = away <= strike_at + band_normal;
                             // No attack-chance roll on the run: a creature running in
                             // means to strike (owner: creatures were not aggressive
@@ -3892,6 +4325,7 @@ pub(crate) fn fight(
                             // Beyond the ordinary blow's band only a lunge goes: its power
                             // attack chance is rolled now.
                             let lunge_only = !ordinary_ok;
+                            // A pursuit still needs the authored power chance.
                             let power_ok = !lunge_only || {
                                 let chance = style.map_or(FALLBACK_POWER_CHANCE, |s| creature_power_chance(s, opponent, fatigue));
                                 next_unit(&mut f.lunge_rng) * 100.0 < chance
@@ -3902,11 +4336,16 @@ pub(crate) fn fight(
                                     "npc combat: {me_name} attacks {target_name} on the run from {away:.0} units ({}closing at {closing:.0} units/s; strikes within {strike_at:.0})",
                                     if lunge_only { "a lunge, " } else { "" }
                                 );
+                                use_style_for_leap = committed;
                                 early = Some((lunge, lunge_only));
                             }
                         }
                     }
                     let decide = ready && (near || early.is_some()) && (feet[2] - tfeet[2]).abs() < 128.0 && fighter.strike_in <= 0.0;
+                    if trace && decide {
+                        let retreat = target_away(fighter.target_velocity, [tfeet[0]-feet[0], tfeet[1]-feet[1]]);
+                        info!("runway eligible actor={id:08X} time={clock:.5} distance={away:.3} off={off:.4} retreat={retreat:.3} near={near} feet={feet:?} target={tfeet:?}");
+                    }
                     // Near its target and nothing decided for a while: what keeps it (#9837).
                     // Not one that flees, hides or waits for its next blow.
                     let (stall_before, strike_at) = (fighter.no_blow_for, f.own_strike.get(&id).copied().unwrap_or(want.1));
@@ -3953,7 +4392,7 @@ pub(crate) fn fight(
                     }
                     let attack = decide
                         && !blocks
-                        && (early.is_some() || rushing || style.is_none_or(|s| {
+                        && ((early.is_some() && !use_style_for_leap) || rushing || style.is_none_or(|s| {
                             let (skill_name, h2h) = match &arm {
                                 Arm::Melee(Some(w)) => (c.forms.weapons.get(w).and_then(|ws| ws.skill.clone()).unwrap_or_else(|| "Melee Weapons".into()), false),
                                 Arm::Melee(None) => ("Unarmed".to_string(), true),
@@ -4030,8 +4469,18 @@ pub(crate) fn fight(
                                 // On the run: a lunge or nothing of the power attacks; a lunge
                                 // alone was rolled already.
                                 let (p, fallback) = match &early {
-                                    Some((lunge, true)) => (lunge.first().copied(), false),
+                                    Some((lunge, true)) => (power_direction(style, lunge, v), false),
                                     Some((lunge, false)) => pick_power(style, opponent, lunge, fatigue, u, v),
+                                    None if rigs.get(&id).is_some_and(|r| times.commits(id, &r.skeleton)) => {
+                                        let retreat = target_away(fighter.target_velocity, [tfeet[0]-feet[0], tfeet[1]-feet[1]]).max(0.0);
+                                        let travel = times.impact_travel.get(&id).copied().unwrap_or_default();
+                                        let strike = creature_spacing(gap.map(|gp| away - gp), reach).1;
+                                        let eligible: Vec<_> = have.iter().copied().filter(|(p, hit)| {
+                                            let d = travel[p.index()] * scale;
+                                            (!lame || d == 0.0) && away + retreat * hit <= strike + d
+                                        }).collect();
+                                        pick_power(style, opponent, &eligible, fatigue, u, v)
+                                    }
                                     None => pick_power(style, opponent, &no_leaps(have, lame || !lunge_lands), fatigue, u, v),
                                 };
                                 if p.is_some_and(|p| p.0 == Power::Forward) && early.is_some() {
@@ -4076,6 +4525,9 @@ pub(crate) fn fight(
                         let delay = power.map(|p| p.1).or(times.hit.get(&id).copied()).unwrap_or(DEFAULT_HIT);
                         let anim = power.map(|p| p.0.group());
                         fighter.blows.push((delay, ActorStrike { attacker: me, target, weapon, creature_damage, point: tchest, dir, anim }));
+                        if trace {
+                            info!("runway start actor={id:08X} time={clock:.5} distance={away:.3} victim={target:?} power={anim:?}");
+                        }
                         // Going on a combo, or the first swing of one (module notes); a power attack
                         // plays its own clip and starts a new run [design].
                         let next = fighter.swing.filter(|_| power.is_none()).and_then(|s| s.next());
@@ -4088,6 +4540,10 @@ pub(crate) fn fight(
                         times.swings.remove(&id);
                         let creature = matches!(arm, Arm::Creature(..));
                         fighter.swing = Some(NpcSwing { t: 0.0, clip: None, run, power: power.is_some(), speed, creature });
+                        fighter.landing.pending = creature
+                            && power.is_some_and(|p| p.0 == Power::Forward)
+                            && early.is_some()
+                            && rigs.get(&id).is_some_and(|r| times.commits(id, &r.skeleton));
                         let swing = SwingPick { next, rolls: [next_unit(&mut f.swing_rng), next_unit(&mut f.swing_rng)], turn: None };
                         anims.write(PlayAttack { actor: id, weapon, melee: true, sights: false, kind: Move::Attack, power: power.map(|p| p.0), swing: power.is_none().then_some(swing) });
                         f.stats.strikes += 1;
@@ -4133,6 +4589,36 @@ fn melee_prefix(c: &Combat, arm: &Arm) -> &'static str {
         Arm::Melee(None) => "h2h",
         _ => "",
     }
+}
+
+fn ghost_spear(name: Option<&str>) -> bool {
+    name.is_some_and(|n| n.starts_with("NVDLC01WeapThrowingSpearGhost"))
+}
+
+// Dead Money's ranged ghosts open with their finite throwable stack.
+// Only select what this spawn actually carries. The Villa melee-only
+// loadout and the Trapper's bear trap fist must stay intact.
+fn ghost_weapon(c: &Combat, g: &fnv_game::Game, me: FormId, held: Option<FormId>, distance: f32) -> Option<FormId> {
+    let inv = g.world.peek(me)?.inventory.as_ref()?;
+    let rank = |w: FormId| {
+        let name = c.forms.weapons.get(&w)?.edid.as_deref()?;
+        if ghost_spear(Some(name)) || (name == "NVDLC01WeapGhostGasBomb" && distance > crate::npc_grenades::MIN_THROW) { Some(0) }
+        else if name.starts_with("NVDLC01WeapKnifeSpearGhost") { Some(1) }
+        else { None }
+    };
+    if held.is_some_and(|w| rank(w).is_none() && c.forms.weapons.get(&w).and_then(|s| s.edid.as_deref()) != Some("NVDLC01WeapGhostGasBomb")) { return None; }
+    // These handheld weapons have no embedded weapon list (CREA LNAM).
+    // Restrict picks to the DLC loadout above and let equip validate the item.
+    inv.free_iter().filter(|(_, n)| *n > 0)
+        .filter_map(|(w, _)| Some((rank(w)?, Some(w) != held, w)))
+        .min().map(|(_, _, w)| w)
+}
+
+#[test]
+fn throwing_spears_are_distinct_from_ghost_melee_weapons() {
+    assert!(ghost_spear(Some("NVDLC01WeapThrowingSpearGhost50")));
+    assert!(!ghost_spear(Some("NVDLC01WeapKnifeSpearGhost1")));
+    assert!(!ghost_spear(None));
 }
 
 /// What an actor fights with: the weapon drawn on it (a gun, unless its style keeps it to
@@ -5448,12 +5934,14 @@ mod tests {
     fn fighter_keeps_combat_plan_across_brief_target_absence_and_drops_past_grace() {
         let tactic = Tactic { cover_roll_in: 7.5, flank_in: 4.25, use_cover: true, ..Tactic::default() };
         let mut x = Fighter {
+            windup: Windup::Bound,
             target: FormId(0xD6F51),
             arm: Arm::Gun(FormId(0x100)),
             seen_for: 3.0,
             firing_for: 1.0,
             ranged: None,
             strike_in: 0.0,
+            landing: Landing::default(),
             swim_noted: false,
             pulled: false,
             blows: Vec::new(),
@@ -5509,6 +5997,7 @@ mod tests {
         // fighter stays alive in `f.fighters` and preserves its tactic timers & temper.
         assert!(keep_fighter_while_target_absent(&mut x, State::Combat, true, true, 10.0));
         assert_eq!(x.target_absent_since, Some(10.0));
+        assert_eq!(x.windup, Windup::Idle);
         assert_eq!(x.crouched_since, None, "active crouch cleared while target is absent");
         assert!(keep_fighter_while_target_absent(&mut x, State::Lost, true, true, 12.5));
         assert_eq!((x.tactic.cover_roll_in, x.tactic.flank_in, x.tactic.use_cover), (7.5, 4.25, true));

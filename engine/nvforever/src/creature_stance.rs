@@ -109,6 +109,16 @@ impl CreatureStance {
         self.anim.stage == Stage::Equipping
     }
 
+    /// A rootless draw can overlay an approach. Keep authored displays planted.
+    pub(crate) fn walk_during_draw(&self) -> bool {
+        !self.warn_only && self.clips.clips.get(&EquipClip::Equip).is_some_and(|c| {
+            (1..=8).all(|i| {
+                let d = c.clip.root_travel(0.0, c.clip.length() * i as f32 / 8.0);
+                d.x * d.x + d.y * d.y <= 0.01
+            })
+        })
+    }
+
     /// Advance the draw cycle by `dt`.
     pub fn step(&mut self, dt: f32) {
         self.anim.step(self.drawn, dt, &self.clips.facts);

@@ -101,3 +101,33 @@ fn restraining_a_fighter_ends_its_combat() {
     g.settle_awareness();
     assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.IsInCombat)"), XVal::Num(0.0));
 }
+
+#[test]
+fn restraint_during_natural_power_preserves_only_the_current_combat() {
+    let (data, forms, refs) = game_fixture();
+    for (group, release) in [("AttackForwardPower", true), ("AttackForwardPower", false), ("AttackLeft", false)] {
+        let world = World::new(&forms, &refs, SimConfig::default());
+        let mut g = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
+        q(&mut g, "GuardRef.StartCombat Player");
+        g.settle_awareness();
+        let actor = fnv_sim::FormId(NPC_REF);
+        g.knvse.natural_attacks.insert(actor, crate::anim_state::NaturalAttack {
+            group, layers: Default::default(), path: "test.kf".into(), serial: 1, time: 0.1,
+        });
+        q(&mut g, "GuardRef.SetRestrained 1");
+        g.settle_awareness();
+        g.settle_awareness();
+        assert_eq!(q(&mut g, "SetFunctionValue (GuardRef.GetRestrained)"), XVal::Num(1.0));
+        let combat = "SetFunctionValue (GuardRef.IsInCombat)";
+        if group == "AttackForwardPower" {
+            assert!(matches!(g.hostility_reason(actor, fnv_sim::FormId::PLAYER_REF), Some(super::Hostile::Forced)));
+        }
+        assert_eq!(q(&mut g, combat), XVal::Num(if group == "AttackLeft" { 0.0 } else { 1.0 }));
+        if release {
+            q(&mut g, "GuardRef.SetRestrained 0");
+        }
+        g.knvse.natural_attacks.remove(&actor);
+        g.settle_awareness();
+        assert_eq!(q(&mut g, combat), XVal::Num(if release { 1.0 } else { 0.0 }));
+    }
+}

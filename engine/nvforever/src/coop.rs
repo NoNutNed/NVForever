@@ -142,7 +142,7 @@
 //! guest's message the host refused).
 
 use crate::actors::ActorWorld;
-use crate::attack_anims::{AttackTimes, Move, PlayAttack};
+use crate::attack_anims::{AttackTimes, Move, PlayAttack, Power, SwingPick};
 use crate::locomotion::{Dying, Locomotion};
 use crate::nav::{show_actor, Who};
 use crate::npc_combat::{Fighters, PuppetPose};
@@ -836,7 +836,7 @@ impl Plugin for CoopPlugin {
                         share_doors,
                         social_mates,
                         areas::coop_areas,
-                        share_npcs,
+                        share_npcs.after(crate::attack_anims::ClipsBound),
                         replication::replicate,
                         follow_looks,
                         follow_npcs,
@@ -1024,6 +1024,11 @@ struct NpcTrack {
     /// When its first state was heard (seconds of `Time`): a new host's first states
     /// do not take it off its furniture here ([`furniture_here`]).
     first_heard: Option<f32>,
+    // Serial, estimated local time of the host's start, and bound clip.
+    swing: Option<(u8, f32, nvf_coop::repl::CreatureSwing)>,
+    recoil_played: bool,
+    /// The attack counter played up to (None until the first state).
+    played: Option<u8>,
     /// The attacks and reloads told and played ([`acts`]).
     acts: acts::CopyActs,
     attacked_at: Option<f32>,
@@ -1031,6 +1036,57 @@ struct NpcTrack {
     blocked: Option<u8>,
 }
 
+#[test]
+fn guest_recoil_once_even_if_attack_was_missed_or_counter_wrapped() {
+    let mut t = NpcTrack::default();
+    let a = nvf_coop::repl::CreatureSwing { kind: 1, variant: 12, age_ms: 80 };
+    let r = nvf_coop::repl::CreatureSwing { kind: nvf_coop::repl::CREATURE_RECOIL, ..a };
+    for serial in [255, 0, 1] {
+        if serial != 0 {
+            t.note_swing(1.0, serial, a);
+            assert!(t.next_attack(1.0, serial).0);
+        }
+        t.note_swing(1.5, serial, r);
+        assert_eq!(t.next_attack(1.5, serial), (false, Some(r)));
+        t.note_swing(1.6, serial, r);
+        t.note_swing(1.7, serial, a);
+        assert_eq!(t.next_attack(1.7, serial), (false, None));
+    }
+}
+
+#[test]
+fn guest_swing_uses_short_buffer_and_plays_once_through_wrap() {
+    let mut t = NpcTrack { delay: 0.1, ..Default::default() };
+    assert!(!t.next_attack(0.0, 255).0);
+    let a = nvf_coop::repl::CreatureSwing { kind: 3, variant: 55, age_ms: 20 };
+    t.note_swing(1.0, 0, a);
+    assert!(!t.next_attack(1.01, 0).0);
+    t.note_swing(1.02, 0, a);
+    assert_eq!(t.next_attack(1.04, 0), (true, Some(a)));
+    assert!(!t.next_attack(1.2, 0).0);
+    assert_eq!(t.next_attack(2.0, 1), (true, None));
+}
+
+#[test]
+fn tagged_windup_catches_up_gradually_then_restores_normal_smoothing() {
+    let mut t = NpcTrack { delay: NPC_DELAY, ..Default::default() };
+    let a = nvf_coop::repl::CreatureSwing { kind: 3, variant: 55, age_ms: 150 };
+    assert_eq!(t.pose_delay(1.0, 0.01), NPC_DELAY);
+    t.note_swing(1.0, 8, a);
+    let (_, swing) = t.next_attack(1.0, 8);
+    assert_eq!(swing.unwrap().age_ms, 110);
+    for i in 0..50 {
+        let next = t.pose_delay(1.0 + i as f32 * 0.01, 0.01);
+        assert!((t.delay - next).abs() <= 0.0031);
+        t.delay = next;
+    }
+    assert_eq!(t.delay, 1.0 / net::NPC_HZ as f32);
+    assert!(t.pose_delay(2.0, 0.01) > t.delay);
+}
+
+/// The host's NPCs whose every state heard and pose drawn a guest logs
+/// (`NVF_COOP_NPC_TRACE`: hex references, comma-separated), to see how the states of one
+/// come in (the Dead Horses put about 150 units on every 0.36 s on a guest).
 /// The NPCs traced on host and guest (`NVF_COOP_NPC_TRACE`: hex references,
 /// comma-separated). The guest logs each state heard and pose drawn. The host logs
 /// sent poses and the guest logs drift up to once a second per reference.
@@ -1066,6 +1122,52 @@ fn eased_npc_delay(delay: f32, spacing: f32, dt: f32, fighting: bool) -> f32 {
 }
 
 impl NpcTrack {
+    fn note_swing(&mut self, now: f32, serial: u8, swing: nvf_coop::repl::CreatureSwing) {
+        // A reaction replaces the swing for the same attack. Never replay
+        // the attack if the first snapshot we heard was already recoil.
+        if self.swing.is_none_or(|(n, _, prior)| n != serial ||
+            (prior.kind != nvf_coop::repl::CREATURE_RECOIL && swing.kind == nvf_coop::repl::CREATURE_RECOIL)) {
+            self.recoil_played = false;
+            self.swing = Some((serial, now - f32::from(swing.age_ms) * 0.001, swing));
+        }
+    }
+
+    // Damage arrives on the live timeline. Keep one sample of foot smoothing
+    // during a tagged windup, easing into it so the lunge never jumps ahead
+    // by the entire interpolation buffer in a single frame.
+    fn pose_delay(&self, now: f32, dt: f32) -> f32 {
+        let normal = eased_delay(self.delay, self.spacing(), dt);
+        if self.swing.is_some_and(|(_, at, s)| s.kind != nvf_coop::repl::CREATURE_RANGED && (0.0..1.0).contains(&(now - at))) {
+            let floor = self.spacing().clamp(1.0 / net::NPC_HZ as f32, NPC_DELAY_MAX);
+            return (self.delay - dt * 0.3).max(floor).min(normal);
+        }
+        normal
+    }
+
+    // Allow two frames at 50 Hz for packet timing variation. Waiting for
+    // the full pose buffer made damage precede contact by about 180 ms.
+    // A repeated pose
+    // must not restart the swing, including when the counter wraps to zero.
+    fn next_attack(&mut self, now: f32, serial: u8) -> (bool, Option<nvf_coop::repl::CreatureSwing>) {
+        if let Some((_, at, mut s)) = self.swing.filter(|(n, _, s)| *n == serial && s.kind == nvf_coop::repl::CREATURE_RECOIL) {
+            self.played = Some(serial);
+            if std::mem::replace(&mut self.recoil_played, true) { return (false, None); }
+            s.age_ms = ((now - at) * 1000.0).round() as u16;
+            return (false, Some(s));
+        }
+        if self.played == Some(serial) { return (false, None); }
+        if let Some((_, at, mut swing)) = self.swing.filter(|(n, _, _)| *n == serial) {
+            // A body shot starts immediately, as on peers without the variant tag.
+            let delay = if swing.kind == nvf_coop::repl::CREATURE_RANGED { 0.0 } else { self.delay.min(0.040) };
+            let age = now - delay - at;
+            if age < 0.0 { return (false, None); }
+            swing.age_ms = (age * 1000.0).round() as u16;
+            self.played = Some(serial);
+            return (true, Some(swing));
+        }
+        (self.played.replace(serial).is_some(), None)
+    }
+
     /// Whether it is in a fight as its newest state has it: aiming, or it attacked within
     /// [`AIM_AFTER_ATTACK`] (a dead one is not).
     fn fighting(&self, now: f32) -> bool {
@@ -2557,7 +2659,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if let Some(a) = doing.anim.as_deref() {
         s.attacks = a.attacks as u16;
         s.reloads = a.reloads as u16;
-        s.attack_kind = attack_kind(a.swing.as_deref());
+        s.attack_kind = attack_kind(a);
         // Which swing it is goes ahead of the state that counts it.
         if let Some(stem) = a.swing.as_deref().filter(|_| s.attack_kind == attack::SWING && last.is_some_and(|l| l.attacks != s.attacks)) {
             link.send_own_act(s.attacks, nvf_coop::acts::What::Attack(nvf_coop::acts::Attack { kind: attack::SWING, swing: acts::swing_of(stem), turn: 0 }));
@@ -2683,23 +2785,61 @@ impl Reader<'_> {
     }
 }
 
-/// What the newest attack was, from the melee swing's clip stem (`attackleft_b`,
-/// `attackforwardpower`; none for a shot).
-fn attack_kind(swing: Option<&str>) -> u8 {
-    let Some(stem) = swing.map(str::to_ascii_lowercase) else { return attack::SHOT };
-    if !stem.contains("power") {
-        return attack::SWING;
+// Only game-defined stems can be selected by the peer.
+const PERK_SWINGS: [(u8, &str); 5] = [
+    (attack::LEGION_ASSAULT, "attackcustom1power"),
+    (attack::RANGER_TAKEDOWN, "attackcustom2power"),
+    (attack::KHAN_LEFT, "attackcustom4power"),
+    (attack::KHAN_RIGHT, "attackcustom5power"),
+    (attack::SCRIBE_COUNTER, "counter"),
+];
+
+fn perk_clip(kind: u8) -> Option<&'static str> {
+    PERK_SWINGS.iter().find(|(id, _)| *id == kind).map(|p| p.1)
+}
+
+#[test]
+fn player_perk_animation_round_trips_and_falls_back_to_direction() {
+    let mut a = nvf_play::combat::WeaponAnim::default();
+    for ((kind, stem), dir) in PERK_SWINGS.into_iter().zip([attack::POWER_FORWARD, attack::POWER_BACK,
+        attack::POWER_LEFT, attack::POWER_RIGHT, attack::POWER]) {
+        a.perk_swing = Some(stem);
+        assert_eq!(attack_kind(&a), kind);
+        assert_eq!(perk_clip(kind), Some(stem));
+        assert_eq!(attack::direction(kind), dir);
+        assert_eq!(perk_clip(dir), None);
     }
-    if stem.contains("forward") {
-        attack::POWER_FORWARD
-    } else if stem.contains("back") {
-        attack::POWER_BACK
-    } else if stem.contains("left") {
-        attack::POWER_LEFT
-    } else if stem.contains("right") {
-        attack::POWER_RIGHT
-    } else {
-        attack::POWER
+    assert_eq!(perk_clip(u8::MAX), None);
+}
+
+/// Send the combat decision. Custom clip names need not include a direction.
+fn attack_kind(a: &nvf_play::combat::WeaponAnim) -> u8 {
+    use fnv_combat::melee::PowerDir;
+    if let Some(kind) = a.perk_swing.and_then(|stem| PERK_SWINGS.iter().find(|(_, name)| *name == stem).map(|p| p.0)) {
+        return kind;
+    }
+    match a.swing_power {
+        Some(PowerDir::Stand) => attack::POWER,
+        Some(PowerDir::Forward) => attack::POWER_FORWARD,
+        Some(PowerDir::Back) => attack::POWER_BACK,
+        Some(PowerDir::Left) => attack::POWER_LEFT,
+        Some(PowerDir::Right) => attack::POWER_RIGHT,
+        None if a.swing.is_some() => attack::SWING,
+        None => attack::SHOT,
+    }
+}
+
+#[test]
+fn custom_power_names_keep_the_selected_player_direction() {
+    use fnv_combat::melee::PowerDir::*;
+    let mut a = nvf_play::combat::WeaponAnim::default();
+    assert_eq!(attack_kind(&a), attack::SHOT);
+    a.swing = Some("attackcustom2power".into());
+    assert_eq!(attack_kind(&a), attack::SWING);
+    for (dir, code) in [(Stand, attack::POWER), (Forward, attack::POWER_FORWARD),
+        (Back, attack::POWER_BACK), (Left, attack::POWER_LEFT), (Right, attack::POWER_RIGHT)] {
+        a.swing_power = Some(dir);
+        assert_eq!(attack_kind(&a), code);
     }
 }
 
@@ -3849,7 +3989,7 @@ fn stand_in_presence(in_world: bool, lost: bool, down: bool, loading: bool) -> (
 #[allow(clippy::type_complexity)]
 fn share_npcs(
     mut coop: ResMut<Coop>,
-    actors: Query<(&RefVisual, &Transform, Option<&Locomotion>, Option<&WeaponHold>, Has<Dying>, &InheritedVisibility, Option<&crate::furniture::OnFurniture>, Option<&crate::outfits::Dressed>, Option<&crate::creature_stance::CreatureStance>), (With<crate::limbs::ActorRig>, Without<Puppet>)>,
+    actors: Query<(&RefVisual, &Transform, Option<&Locomotion>, Option<&WeaponHold>, Has<Dying>, &InheritedVisibility, Option<&crate::furniture::OnFurniture>, Option<&crate::outfits::Dressed>, Option<&crate::creature_stance::CreatureStance>, Option<&crate::attack_anims::CombatPose>), (With<crate::limbs::ActorRig>, Without<Puppet>)>,
     (fighters, mut times): (Res<Fighters>, Option<ResMut<AttackTimes>>),
     mut attacks: MessageReader<PlayAttack>,
     (mut told, mut sent_at): (Local<usize>, Local<HashMap<u32, [f32; 3]>>),
@@ -3873,7 +4013,10 @@ fn share_npcs(
     if let Some(t) = times.as_mut() {
         turns.append(t.begun.get_or_insert_default());
     }
-    for a in std::mem::replace(&mut coop.npc_begun, attacks.read().copied().collect()) {
+    // A tagged pose and its attack count must be sampled together. The
+    // binding pass has already recorded this frame's clip selections.
+    coop.npc_begun.extend(attacks.read().copied());
+    for a in coop.npc_begun.drain(..) {
         let turn = turns.iter().position(|(b, _)| *b == a).map(|i| turns.remove(i).1);
         if let Some(act) = coop.npc_attacks.entry(a.actor).or_default().note(&a, turn) {
             if traced(a.actor) {
@@ -4000,12 +4143,22 @@ fn share_npcs(
     // dead are sent as dead, or a guest's copy died with it and was raised again when it
     // stood up, without its get-up.
     let out_cold = |r: u32| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.knockout(FormId(r)).is_some() && !rt.game.is_dead(FormId(r)));
-    for (v, t, lo, hold, dying, seen, on, dressed, stance) in &actors {
+    coop.repl.swings.clear();
+    for (v, t, lo, hold, dying, seen, on, dressed, stance, pose) in &actors {
         // The dead too, out of sight or not: a guest lays its own body down.
         if (!seen.get() && !dying) || is_puppet(v.0) || players.contains(&v.0) || !feet_placed(t.translation.to_array()) {
             continue;
         }
         let r = v.0;
+        if let Some(pose) = pose.filter(|_| !dying) {
+            if let (Some(mut swing), Some(a)) = (pose.creature_swing, pose.attack.as_ref()) {
+                swing.age_ms = (a.t * 1000.0).round() as u16;
+                coop.repl.swings.insert(r, swing);
+            }
+        }
+        if traced(r) {
+            info!("co-op trace: host {r:08X} feet={:?} serial={} swing={:?}", t.translation.to_array(), coop.npc_attacks.get(&r).map_or(0, |n| n.attacks as u8), coop.repl.swings.get(&r));
+        }
         let pitch = fighters.pitch(r);
         let mut flags = 0;
         flags |= if lo.is_some_and(|l| l.velocity[0].hypot(l.velocity[1]) > 1.0) { npc_flag::MOVING } else { 0 };
@@ -4354,7 +4507,7 @@ fn follow_npcs(
     (sfx, listener, mut sounds, mut sim, loc, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Option<ResMut<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<SecondListener>>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
     mut streamed_since: Local<Option<f32>>,
-    arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>,
+    (arm, attack_times): (Option<Res<nvf_play::armwrestle_coop::ArmBodies>>, Option<Res<crate::attack_anims::AttackTimes>>),
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -4570,7 +4723,7 @@ fn follow_npcs(
             // first states were blended from where they were placed at 1165-1399 units/s
             // otherwise [observed: buckallobill, in game, FNV 1.4.0.525].
             let top = residents.as_deref().and_then(|res| res.top_speed(r)).map_or(NPC_JUMP_SPEED, |run| (run * NPC_RUN_ROOM).min(NPC_JUMP_SPEED));
-            t.delay = eased_npc_delay(t.delay, t.spacing(), dt, t.fighting(now));
+        t.delay = if t.swing.is_some() { t.pose_delay(now, dt) } else { eased_npc_delay(t.delay, t.spacing(), dt, t.fighting(now)) };
             let pose = t.pose(now - t.delay, top);
             if let (true, Some((feet, _, moving))) = (traced(r), pose) {
                 info!("co-op trace: {r:08X} drawn at {now:.3} for {:.3} (top {top:.0}): ({:.0}, {:.0}, {:.0}) moving {moving}", now - t.delay, feet[0], feet[1], feet[2]);
@@ -4643,28 +4796,46 @@ fn follow_npcs(
         // A reload keeps its aim up as an attack does: its clip plays only over one
         // (`attack_anims::start`).
         let did = t.acts.next(now, drawn, melee);
-        if did.is_some() {
+        let (attacked, swing) = t.next_attack(now, s.attacks);
+        let recoil = swing.is_some_and(|s| s.kind == nvf_coop::repl::CREATURE_RECOIL);
+        // An attack can arrive as the target changes and DRAWN momentarily
+        // clears. Keep the embedded weapon's clip and variant sequence.
+        let body_attack = s.weapon != 0 && attack_times.as_deref().is_some_and(|a| a.creature_melee)
+            && combat.as_deref().and_then(|c| c.forms.weapons.get(&FormId(s.weapon))).is_some_and(|ws| ws.embedded);
+        let drawn = drawn || (attacked && body_attack) || swing.is_some() || t.swing.is_some_and(|(serial, at, _)| serial == s.attacks && now - at < AIM_AFTER_ATTACK);
+        if attacked && traced(r) {
+            info!("co-op trace: play {r:08X} serial={} delay={:.3} swing={swing:?} weapon={:08X}", s.attacks, t.delay, s.weapon);
+        }
+        if attacked || did.is_some() {
             t.attacked_at = Some(now);
         }
         let sights = s.has(npc_flag::SIGHTS);
         let block_hit = block_pulse(&mut t.blocked, s.blocks, npc_block::COUNT);
         let blocking = drawn && s.blocks & npc_block::BLOCKING != 0;
-        let fighting = drawn && (s.has(npc_flag::AIMING) || blocking || t.attacked_at.is_some_and(|at| now - at < AIM_AFTER_ATTACK));
-        fighters.set_puppet(r, fighting.then_some(PuppetPose { pitch: s.pitch, weapon, sights, crouched: s.has(npc_flag::SNEAKING), blocking }));
-        if fighting && block_hit {
+        let fighting = drawn && (s.has(npc_flag::AIMING) || blocking || recoil || attacked || t.attacked_at.is_some_and(|at| now - at < AIM_AFTER_ATTACK));
+        fighters.set_puppet(r, fighting.then_some(PuppetPose { creature_swing: swing, player: false, perk: None, pitch: s.pitch, weapon, sights, crouched: s.has(npc_flag::SNEAKING), blocking }));
+        if recoil {
+            attacks.write(PlayAttack { actor: r, weapon: None, melee: true, sights: false, kind: Move::Recoil, power: None, swing: None });
+        } else if fighting && block_hit {
             attacks.write(PlayAttack { actor: r, weapon, melee: true, sights: false, kind: Move::BlockHit, power: None, swing: None });
         }
         if let Some(acts::Did::Reload(round)) = did {
-            if traced(r) {
-                info!("co-op trace: {r:08X} copy plays a reload{}", if round { "'s next round" } else { "" });
-            }
             attacks.write(acts::copied_reload(r, weapon, round));
         }
-        if let Some(acts::Did::Attack(told)) = did {
-            if traced(r) {
-                info!("co-op trace: {r:08X} copy plays {told:?}");
+        let managed = swing.is_some() || body_attack || t.swing.is_some_and(|(serial, _, _)| serial == s.attacks);
+        if (managed && fighting && attacked) || (!managed && matches!(did, Some(acts::Did::Attack(_)))) {
+            let strike = swing.filter(|s| s.kind != nvf_coop::repl::CREATURE_RANGED);
+            let weapon = if strike.is_some() { None } else { weapon };
+            let melee = is_melee(actor_world.as_deref(), weapon);
+            let power = strike.and_then(|a| a.kind.checked_sub(2)).and_then(|i| Power::ALL.get(usize::from(i)).copied());
+            if let (false, Some(acts::Did::Attack(told))) = (managed, did) {
+                attacks.write(acts::copied_attack(r, weapon, melee, sights, told, true));
+            } else {
+            attacks.write(PlayAttack { actor: r, weapon, melee, sights: sights && !melee, kind: Move::Attack, power, swing: (melee && power.is_none()).then(SwingPick::default) });
             }
-            attacks.write(acts::copied_attack(r, weapon, melee, sights, told, true));
+            // For these attacks the pose starts the wind-up. Only an
+            // actual release from the host produces effects (shots_in).
+            if body_attack && !melee { continue; }
             // Its shot, heard as the host's NPC's is there (no shot is fired here).
             if let Some(snd) = weapon.filter(|_| !melee).and_then(|w| shot_sound(sfx.as_deref(), listener.as_deref(), second.as_deref(), w, s.feet)) {
                 sounds.write(snd);
@@ -4676,6 +4847,25 @@ fn follow_npcs(
             if let (Some(w), Some(projectile)) = (weapon, projectile) {
                 let (eye, dir) = shot_ray(s.feet, s.heading, s.pitch);
                 fired.write(nvf_play::combat::ShotFired { projectile, weapon: w, shooter: FormId(r), at: Some(eye), dir: Some(dir), mods: 0 });
+            }
+        }
+    }
+    // place_like_host revives placed references only. A summoned Dead
+    // Money ghost can also fall locally while recovering from its own
+    // blast. Only reconcile a fresh, matching host-created ghost here:
+    // a dynamic number alone is not proof of identity on another client.
+    if let Some(sim) = sim.as_deref() {
+        for (&r, track) in &coop.npcs {
+            let id = FormId(r);
+            if !id.is_dynamic() || !g.is_dead(id) || !coop.looks_taken.contains_key(&r) { continue; }
+            let Some(&(at, s)) = track.samples.back() else { continue };
+            if now - at > 1.0 || s.has(npc_flag::DEAD) || s.has(npc_flag::KNOCKED)
+                || s.base == 0 || coop.host_disabled.contains(&r) { continue; }
+            let base = FormId(s.base);
+            if !sim.world.peek(id).is_some_and(|st| st.base == base && !st.deleted()) { continue; }
+            if sim.world.forms.get(base).is_some_and(|b| b.edid.as_deref().is_some_and(|name| name.starts_with("NVDLC01CrGhost"))) {
+                info!("co-op: {id} recovered on the host: restore the guest ghost");
+                g.coop_revive(id);
             }
         }
     }
@@ -5854,7 +6044,7 @@ fn act(
     );
     let sights = s.has(flag::SIGHTS);
     // The attack clips play only on an actor with an aim (attack_anims::start).
-    fighters.set_puppet(reference, fighting.then_some(PuppetPose { pitch: s.pitch, weapon, sights, crouched: sneaking, blocking }));
+    fighters.set_puppet(reference, fighting.then_some(PuppetPose { creature_swing: None, player: true, perk: perk_clip(s.attack_kind), pitch: s.pitch, weapon, sights, crouched: sneaking, blocking }));
     if !fighting {
         return None;
     }
@@ -5862,9 +6052,22 @@ fn act(
         attacks.write(PlayAttack { actor: reference, weapon, melee: true, sights: false, kind: Move::BlockHit, power: None, swing: None });
     }
     if attacked {
+        if s.attack_kind <= attack::POWER_RIGHT {
         // Which swing it was, when it told ([`acts`]); else the first of the weapon's own.
         let told = p.told.filter(|(n, k)| *n == s.attacks && k.kind == s.attack_kind).map(|(_, k)| k);
         attacks.write(acts::copied_attack(reference, weapon, melee, sights, told.or(Some(nvf_coop::acts::Attack { kind: s.attack_kind, ..Default::default() })), false));
+        } else {
+        let power = match attack::direction(s.attack_kind) {
+            attack::POWER => Some(Power::Normal),
+            attack::POWER_FORWARD => Some(Power::Forward),
+            attack::POWER_BACK => Some(Power::Back),
+            attack::POWER_LEFT => Some(Power::Left),
+            attack::POWER_RIGHT => Some(Power::Right),
+            _ => None,
+        };
+        let swing = (melee && power.is_none()).then(SwingPick::default);
+        attacks.write(PlayAttack { actor: reference, weapon, melee, sights: sights && !melee, kind: Move::Attack, power: power.filter(|_| melee), swing });
+        }
     }
     if reloaded {
         info!("co-op: stand-in {reference:08X} plays a reload (aiming {})", s.has(flag::AIMING));

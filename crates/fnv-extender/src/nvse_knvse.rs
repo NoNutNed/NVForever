@@ -272,6 +272,9 @@ impl NvseKnvseOwn for Game<'_> {
 /// [documented: GetAnimationAttributes' Sequence Type list; hypothesis: the body's clip is
 /// one of the two]. A sequence that is not the body's: -1, None.
 fn sequence_type(g: &Game, a: Option<FormId>, path: &str) -> i64 {
+    if a.and_then(|a| g.knvse.natural_attacks.get(&a)).is_some_and(|c| same(&c.path, path)) {
+        return 4;
+    }
     let Some(st) = a.and_then(|a| g.senses.anim.get(&a)) else { return -1 };
     if !st.clip.as_deref().is_some_and(|c| same(c, path)) {
         return -1;
@@ -299,7 +302,11 @@ fn attributes(g: &mut Game, a: Option<FormId>, path: &str) -> XVal {
         cycle: 0,
         text_keys: Vec::new(),
     });
-    let group = a.and_then(|a| g.senses.anim.get(&a)).filter(|s| s.clip.as_deref().is_some_and(|c| same(c, path))).and_then(|s| s.group).unwrap_or("");
+    let attack = a.and_then(|a| g.knvse.natural_attacks.get(&a)).filter(|c| same(&c.path, path));
+    let attack_time = attack.map(|c| f64::from(c.time));
+    let group = attack.map(|c| c.group).or_else(|| a.and_then(|a| g.senses.anim.get(&a))
+        .filter(|s| s.clip.as_deref().is_some_and(|c| same(c, path))).and_then(|s| s.group)).unwrap_or("");
+    let group_id = attack.and_then(|c| g.anim_group_code(c.group)).map_or(-1.0, f64::from);
     let keys = g.text_keys_of(a, path);
     let weight = a.and_then(|a| {
         let first = a == FormId::PLAYER_REF && g.senses.first_person;
@@ -312,8 +319,7 @@ fn attributes(g: &mut Game, a: Option<FormId>, path: &str) -> XVal {
     let values = XVal::Array(g.ext.new_array(ArrayKind::List, values));
     let mut m: Vec<(&str, XVal)> = vec![
         ("accumRootName", XVal::Str(info.accum_root.clone())),
-        // [hypothesis: the group's number is not kept; -1 as the Sequence Type list's None]
-        ("animGroupId", XVal::Num(-1.0)),
+        ("animGroupId", XVal::Num(group_id)),
         ("sequenceType", XVal::Num(sequence_type(g, a, path) as f64)),
         // Clamp 0, looping 1 [documented: Key Type list; hypothesis: from the cycle].
         ("keyType", XVal::Num(if info.cycle == 2 { 0.0 } else { 1.0 })),
@@ -346,6 +352,8 @@ fn attributes(g: &mut Game, a: Option<FormId>, path: &str) -> XVal {
                 let scaled = g.script_sequence_time(a, path);
                 (sequence.clock_offset, unscaled, scaled)
             }
+        } else if let Some(t) = attack_time {
+            (t - g.anim_clock(a, false), t, t)
         } else {
             let global = g.anim_clock(a, false);
             let offset = g.knvse.offsets.get(&(a, k.clone())).copied().unwrap_or(0.0);
