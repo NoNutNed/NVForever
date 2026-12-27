@@ -6,7 +6,7 @@
 use crate::cond::{self, Condition, ParamTypes};
 use crate::quest::{Objective, QuestDef, StageEntry, Target};
 use fnv_esm::decode::{decode_sub, DecodeCtx};
-use fnv_esm::schema::TypeDef;
+use fnv_esm::schema::{Prim, TypeDef};
 use fnv_esm::{LoadOrder, Record, Schema};
 use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarType};
 use fnv_script::{decode_unit, FunctionTable, Program};
@@ -1966,19 +1966,30 @@ pub type Fields = Vec<([u8; 4], Json)>;
 
 pub struct RecordFields {
     schema: Schema,
-    records: HashMap<FormId, (Record, OnceLock<Fields>)>,
+    records: HashMap<FormId, (Record, u8, OnceLock<Fields>)>,
+    /// Local FormID high byte -> load-order slot, indexed by the plugin supplying the record.
+    slots: Vec<[u8; 256]>,
 }
 
 impl RecordFields {
-    fn new(schema: &Schema, records: impl IntoIterator<Item = (FormId, Record)>) -> RecordFields {
-        RecordFields { schema: schema.clone(), records: records.into_iter().map(|(f, r)| (f, (r, OnceLock::new()))).collect() }
+    fn new(schema: &Schema, lo: &LoadOrder, records: impl IntoIterator<Item = (FormId, usize, Record)>) -> RecordFields {
+        // Keep the load order's master/self mapping available after the lazy decoder
+        // outlives the load order. An override's own FormID still names the original file.
+        let slots = (0..lo.plugins.len())
+            .map(|pi| {
+                let masters = lo.master_map(pi);
+                std::array::from_fn(|i| masters.get(i).copied().unwrap_or(pi as u8))
+            })
+            .collect();
+        let records = records.into_iter().map(|(f, pi, r)| (f, (r, pi as u8, OnceLock::new()))).collect();
+        RecordFields { schema: schema.clone(), records, slots }
     }
 
     /// The decoded subrecords of `form`, in record order; `None` when it is not a
     /// winning record of a [`FIELD_SIGS`] type.
     pub fn get(&self, form: &FormId) -> Option<&Fields> {
-        let (r, fields) = self.records.get(form)?;
-        Some(fields.get_or_init(|| numeric_fields(&self.schema, r)))
+        let (r, pi, fields) = self.records.get(form)?;
+        Some(fields.get_or_init(|| numeric_fields(&self.schema, r, &self.slots[usize::from(*pi)])))
     }
 
     /// How many records there are (decoded or not).
@@ -2006,7 +2017,7 @@ const ACTOR_SUBS: [[u8; 4]; 25] = [
 
 /// A record's subrecords decoded by the schema, with each enum as its number (the
 /// decoder names them) so a script getter can return it.
-fn numeric_fields(schema: &Schema, r: &Record) -> Vec<([u8; 4], Json)> {
+fn numeric_fields(schema: &Schema, r: &Record, slots: &[u8; 256]) -> Vec<([u8; 4], Json)> {
     let mut ctx = DecodeCtx { schema, on_formid: None };
     let mut out = Vec::new();
     let actor = matches!(&r.header.sig, b"NPC_" | b"CREA");
@@ -2016,15 +2027,32 @@ fn numeric_fields(schema: &Schema, r: &Record) -> Vec<([u8; 4], Json)> {
         }
         let Some(mut v) = decode_sub(&r.header.sig, &s, &mut ctx).value else { continue };
         if let Some(def) = schema.lookup(&r.header.sig, &s.sig) {
-            enums_to_numbers(schema, &def.ty, &mut v);
+            // NVSE compares these authored references with live, load-order FormIDs.
+            // Session overrides already use live IDs and bypass this decoder.
+            let weather_ref = match &r.header.sig {
+                b"WRLD" => matches!(&s.sig, b"CNAM" | b"WNAM" | b"INAM"),
+                b"CELL" => &s.sig == b"XCIM",
+                b"CLMT" => &s.sig == b"WLST",
+                b"WTHR" => &s.sig[1..] == b"IAD" && s.sig[0] <= 5,
+                _ => false,
+            };
+            script_field_value(schema, &def.ty, &mut v, weather_ref.then_some(slots));
         }
         out.push((s.sig, v));
     }
     out
 }
 
-fn enums_to_numbers(schema: &Schema, t: &TypeDef, v: &mut Json) {
+fn script_field_value(schema: &Schema, t: &TypeDef, v: &mut Json, slots: Option<&[u8; 256]>) {
     match (schema.resolve(t), v) {
+        (TypeDef::Prim(Prim::FormId), v) => {
+            let Some(slots) = slots else { return };
+            let Some(local) = fnv_world::fields::formid_of(v).filter(|&id| id != 0) else { return };
+            let global = (u32::from(slots[(local >> 24) as usize]) << 24) | (local & 0x00FF_FFFF);
+            if global != local {
+                *v = Json::String(fnv_esm::decode::formid_str(global));
+            }
+        }
         (TypeDef::Enum { values, .. }, v @ Json::String(_)) => {
             let name = v.as_str().unwrap_or_default().to_string();
             if let Some((n, _)) = values.iter().find(|(_, s)| *s == name) {
@@ -2034,13 +2062,13 @@ fn enums_to_numbers(schema: &Schema, t: &TypeDef, v: &mut Json) {
         (TypeDef::Struct(fields), Json::Object(o)) => {
             for f in fields {
                 if let Some(x) = o.get_mut(&f.name) {
-                    enums_to_numbers(schema, &f.ty, x);
+                    script_field_value(schema, &f.ty, x, slots);
                 }
             }
         }
         (TypeDef::Array { elem, .. }, Json::Array(a)) => {
             for x in a {
-                enums_to_numbers(schema, elem, x);
+                script_field_value(schema, elem, x, slots);
             }
         }
         _ => {}
@@ -2263,7 +2291,11 @@ impl GameData {
             .collect();
         clock.lap("object bounds");
         let form_flags: HashMap<FormId, u32> = winners.iter().filter(|(_, _, r)| r.header.flags != 0).map(|&(g, _, r)| (FormId(g), r.header.flags)).collect();
-        let record_fields = RecordFields::new(schema, winners.iter().filter(|(_, _, r)| FIELD_SIGS.contains(&r.header.sig)).map(|&(g, _, r)| (FormId(g), r.clone())));
+        let record_fields = RecordFields::new(
+            schema,
+            lo,
+            winners.iter().filter(|(_, _, r)| FIELD_SIGS.contains(&r.header.sig)).map(|&(g, pi, r)| (FormId(g), pi, r.clone())),
+        );
         let station_flags: HashMap<FormId, u32> = winners.iter().filter(|w| &w.2.header.sig == b"TACT").map(|w| (FormId(w.0), w.2.header.flags)).collect();
         let talking_voices: HashMap<FormId, FormId> = winners
             .iter()
