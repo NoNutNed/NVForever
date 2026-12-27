@@ -1248,6 +1248,33 @@ struct Rig {
     carry: Option<Vec2>,
 }
 
+/// A posture's own idle takes precedence over every standing fallback, including
+/// kNVSE replacements. Keep the existing override order within each group.
+fn player_clip_path(key: ClipKey, folder: &str, overrides: &HashMap<String, Vec<String>>, exists: impl Fn(&str) -> bool) -> Option<String> {
+    let choose = |group: &[String]| {
+        let replaced = group.iter().find_map(|c| {
+            let c = c.to_ascii_lowercase();
+            let name = c.rsplit('\\').next().unwrap_or(&c);
+            let found = overrides.get(name)?;
+            // Prefer the full suffix, then a matching file name for this sex.
+            // The last entry is the top of the replacement stack.
+            let tail = format!("\\{c}");
+            let other_sex = if c.contains("female\\") { "\\male\\" } else { "\\female\\" };
+            let pick = found.iter().rev().find(|p| p.to_ascii_lowercase().ends_with(&tail)).or_else(|| found.iter().rev().find(|p| !p.to_ascii_lowercase().contains(other_sex)));
+            pick.map(|p| format!("meshes\\{p}"))
+        });
+        replaced.filter(|p| exists(p)).or_else(|| group.iter().map(|c| format!("{folder}{c}")).find(|p| exists(p)))
+    };
+    let candidates = key.candidates();
+    if matches!(key, ClipKey::Idle(Stance::Sneak | Stance::Swim, ..) | ClipKey::Crouch) {
+        // idle_clips puts the posture-specific clip before both standing paths.
+        let (posture, standing) = candidates.split_at(1);
+        choose(posture).or_else(|| choose(standing))
+    } else {
+        choose(&candidates)
+    }
+}
+
 /// Whether `path` (under the data folder, `meshes\…`, as `Rig::clip_for` names a clip)
 /// is one of kNVSE's replacement files in `overrides` (their paths under meshes).
 fn is_replacement(overrides: &HashMap<String, Vec<String>>, path: &str) -> bool {
@@ -1791,24 +1818,7 @@ impl Rig {
             self.clips.insert(key, found.clone());
             return found;
         }
-        // A kNVSE replacement of a candidate's file comes first [documented:
-        // SetActorAnimationPath, "the anim group that is overridden is specified in the
-        // KF file"; hypothesis: a replacement file is named as the clip it replaces, as
-        // in the mods' folders (`mtfastforward.kf`)].
-        // A replacement whose path ends as the candidate does (`locomotion\female\
-        // mtforward.kf`) beats one that only shares the file's name, so a folder with
-        // `male` and `female` files gives each body its own; among equals the later file
-        // (the stack's top) wins.
-        let replaced = key.candidates().into_iter().find_map(|c| {
-            let c = c.to_ascii_lowercase();
-            let name = c.rsplit('\\').next().unwrap_or(&c);
-            let found = self.overrides.get(name)?;
-            let tail = format!("\\{c}");
-            let other_sex = if c.contains("female\\") { "\\male\\" } else { "\\female\\" };
-            let pick = found.iter().rev().find(|p| p.to_ascii_lowercase().ends_with(&tail)).or_else(|| found.iter().rev().find(|p| !p.to_ascii_lowercase().contains(other_sex)));
-            pick.map(|p| format!("meshes\\{p}"))
-        });
-        let mut path = replaced.filter(|p| ctx.models.data.vfs.exists(p)).or_else(|| key.candidates().into_iter().map(|c| format!("{}{c}", self.folder)).find(|p| ctx.models.data.vfs.exists(p)));
+        let mut path = player_clip_path(key, &self.folder, &self.overrides, |p| ctx.models.data.vfs.exists(p));
         // A grip clip may carry the weapon's name after its number
         // (`2hrhandgrip3_combatshotgun.kf`): the folder's one for that prefix and number.
         if let (None, ClipKey::Grip(p, n)) = (&path, key) {
@@ -7832,6 +7842,23 @@ mod tests {
     fn the_grip_clip_is_named_by_prefix_and_number() {
         assert_eq!(ClipKey::Grip("2hr", 3).candidates(), vec!["2hrhandgrip3.kf".to_string()]);
         assert_eq!(ClipKey::Grip("1lm", 1).candidates(), vec!["1lmhandgrip1.kf".to_string()]);
+    }
+
+    #[test]
+    fn standing_replacement_only_wins_when_the_posture_idle_is_missing() {
+        let folder = r"meshes\characters\_male\";
+        let sneak = ClipKey::Idle(Stance::Sneak, false, false);
+        let stand = ClipKey::Idle(Stance::Stand, false, false);
+        let mut overrides = HashMap::from([("mtidle.kf".to_string(), vec![r"pack\locomotion\mtidle.kf".to_string()])]);
+        let standing_mod = r"meshes\pack\locomotion\mtidle.kf";
+        for (key, file) in [(sneak, "sneakmtidle.kf"), (ClipKey::Crouch, "sneakmtidle.kf"), (ClipKey::Idle(Stance::Swim, false, false), "swimmtidle.kf")] {
+            assert_eq!(player_clip_path(key, folder, &overrides, |_| true), Some(format!("{folder}{file}")));
+            assert_eq!(player_clip_path(key, folder, &overrides, |p| !p.ends_with(file)).as_deref(), Some(standing_mod));
+        }
+        assert_eq!(player_clip_path(stand, folder, &overrides, |_| true).as_deref(), Some(standing_mod));
+        overrides.insert("sneakmtidle.kf".into(), vec![r"pack\sneakmtidle.kf".into()]);
+        assert_eq!(player_clip_path(sneak, folder, &overrides, |_| true).as_deref(), Some(r"meshes\pack\sneakmtidle.kf"));
+        assert_eq!(player_clip_path(sneak, folder, &overrides, |p| p.starts_with(folder)).as_deref(), Some(r"meshes\characters\_male\sneakmtidle.kf"));
     }
 
     /// A kNVSE pack's `2hraimis.kf` is told from the stock clip of the same name (#6373).
